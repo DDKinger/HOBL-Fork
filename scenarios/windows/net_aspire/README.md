@@ -6,8 +6,16 @@ source (tag `v9.4.2`). It restores, cleans, then performs a no-restore rebuild o
 
 ## What HOBL sets up (from `net_aspire_resources/net_aspire_prep.ps1`)
 
-- winget: .NET SDK 10 preview, .NET SDK 8, Git
-- Clones `dotnet/aspire` @ `v9.4.2` to `<drive>\aspire`
+- winget: the pinned .NET SDK (`sdk_version` in `net_aspire.py`, only if not installed), .NET SDK 8, Git
+- Clones `dotnet/aspire` @ `v9.4.2` to `<drive>\aspire_dotnet<major>` (e.g. `C:\aspire_dotnet11`)
+
+## Pinned build SDK
+
+This branch builds with exactly the .NET SDK in `NetAspire.sdk_version`. Prep writes it to the
+checkout's `global.json` (`sdk.version`, `tools.dotnet`, `rollForward=disable`), and prep and
+every run fail if `dotnet --version` in the checkout differs. Each SDK uses its own checkout and
+prep marker (e.g. `net_aspire9_dotnet11`), so it never changes the default `<drive>\aspire`
+checkout or another SDK's. Only `sdk_version` differs between the SDK branches.
 
 ## Choose the build drive (e.g. NTFS vs ReFS)
 
@@ -16,14 +24,14 @@ source (tag `v9.4.2`). It restores, cleans, then performs a no-restore rebuild o
 workload_drive = E:
 ```
 
-The checkout moves to `E:\aspire`, and NuGet packages, the NuGet HTTP cache and TEMP move
+The checkout moves to `E:\aspire_dotnet<major>`, and NuGet packages, the NuGet HTTP cache and TEMP move
 to `E:\aspire_cache`. Prep also copies `C:\Program Files\dotnet` to `E:\aspire_cache\dotnet`
 (re-run prep after changing the installed SDKs), and the build uses that copy, so the SDK is
 read from the selected drive too. HOBL scripts, logs and results stay where they were. Each
 phase logs the drive's filesystem and `fsutil devdrv query` result (Dev Drive or not).
 `E`, `e:` and `E:\` are accepted as `E:`. Prep is tracked separately for each drive. Leaving
-`workload_drive` empty, or selecting the HOBL script drive (normally `C:`), keeps the original
-behavior: `C:\aspire`, default NuGet caches and TEMP, and the original prep.
+`workload_drive` empty, or selecting the HOBL script drive (normally `C:`), uses
+`C:\aspire_dotnet<major>` with the default NuGet caches, TEMP and system .NET install.
 
 ## Optional MSBuild binary logs
 
