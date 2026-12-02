@@ -5,7 +5,8 @@ param(
     [string]$logFile = "",
     [string]$startTime = (Get-Date).ToString("o"),
     [string]$WorkloadDrive = "",
-    [switch]$binlog
+    [switch]$binlog,
+    [Parameter(Mandatory)][string]$SdkVersion
 )
 
 # Require PowerShell > 7
@@ -105,7 +106,7 @@ function check {
 "-- net_aspire run started" | log
 Write-RunPhaseMarker "phase.run_prep.start"
 
-$aspireDir = & "$PSScriptRoot\net_aspire_workload.ps1" -WorkloadDrive $WorkloadDrive
+$aspireDir = & "$PSScriptRoot\net_aspire_workload.ps1" -WorkloadDrive $WorkloadDrive -SdkVersion $SdkVersion
 
 # Change to aspire directory
 if (-not (Test-Path $aspireDir)) {
@@ -151,7 +152,12 @@ if ($WorkloadDrive -and $dotnetCmd.Source -ne "$env:DOTNET_ROOT\dotnet.exe") {
     Exit 1
 }
 "-- dotnet on PATH: $($dotnetCmd.Source)" | log
-"-- Active SDK version: $(dotnet --version 2>&1)" | log
+$activeSdk = (dotnet --version 2>&1 | Out-String).Trim()
+if ($activeSdk -ne $SdkVersion) {
+    " ERROR - Expected .NET SDK $SdkVersion in $aspireDir, dotnet --version returned '$activeSdk'. Re-run prep." | log
+    Exit 1
+}
+"-- Active SDK version: $activeSdk" | log
 "-- All installed SDKs:" | log
 dotnet --list-sdks 2>&1 | ForEach-Object { "   $_" | log }
 

@@ -3,7 +3,8 @@
 
 param(
     [string]$logFile = "",
-    [string]$WorkloadDrive = ""
+    [string]$WorkloadDrive = "",
+    [Parameter(Mandatory)][string]$SdkVersion
 )
 
 $scriptDrive = Split-Path -Qualifier $PSScriptRoot
@@ -51,7 +52,7 @@ function log {
 
 Set-Content -Path $logFile -encoding utf8 "-- net_aspire teardown started ($logSuffix version)"
 
-$aspireDir = & "$PSScriptRoot\net_aspire_workload.ps1" -WorkloadDrive $WorkloadDrive
+$aspireDir = & "$PSScriptRoot\net_aspire_workload.ps1" -WorkloadDrive $WorkloadDrive -SdkVersion $SdkVersion
 
 if (Test-Path $aspireDir) {
     "-- Cleaning Aspire build artifacts" | log
