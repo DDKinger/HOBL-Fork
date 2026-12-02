@@ -3,7 +3,8 @@
 
 param(
     [string]$logFile = "",
-    [string]$WorkloadDrive = ""
+    [string]$WorkloadDrive = "",
+    [Parameter(Mandatory)][string]$SdkVersion
 )
 
 $scriptDrive = Split-Path -Qualifier $PSScriptRoot
@@ -129,9 +130,18 @@ try {
     "Could not remove msstore source (continuing): $($_.Exception.Message)" | log
 }
 
-"-- Installing .NET SDK 10.0 - 10.0.100-preview.5.25277.114 same version that's in restore.cmd" | log
-winget install --id Microsoft.DotNet.SDK.Preview --source winget --version 10.0.100-preview.5.25277.114 --accept-source-agreements --accept-package-agreements
-checkWinget($lastexitcode)
+$Env:Path = [System.Environment]::GetEnvironmentVariable("Path", "Machine") + ";" + [System.Environment]::GetEnvironmentVariable("Path", "User")
+$sdkInstalled = (Get-Command dotnet -ErrorAction SilentlyContinue) -and
+    @(dotnet --list-sdks 2>$null | Where-Object { $_ -like "$SdkVersion *" }).Count -gt 0
+if ($sdkInstalled) {
+    # Don't let winget replace or upgrade an exact SDK that is already installed.
+    "-- .NET SDK $SdkVersion already installed" | log
+} else {
+    $sdkPackage = if ($SdkVersion.Contains("-")) { "Microsoft.DotNet.SDK.Preview" } else { "Microsoft.DotNet.SDK.$($SdkVersion.Split('.')[0])" }
+    "-- Installing .NET SDK $SdkVersion ($sdkPackage)" | log
+    winget install --id $sdkPackage --source winget --version $SdkVersion --accept-source-agreements --accept-package-agreements
+    checkWinget($lastexitcode)
+}
 $Env:Path = [System.Environment]::GetEnvironmentVariable("Path", "Machine") + ";" + [System.Environment]::GetEnvironmentVariable("Path", "User")
 
 # -------------------------------------------------------------------
@@ -181,7 +191,7 @@ check($lastexitcode)
 # -------------------------------------------------------------------
 # Clone and checkout Aspire repo
 # -------------------------------------------------------------------
-$aspireDir = & "$PSScriptRoot\net_aspire_workload.ps1" -WorkloadDrive $WorkloadDrive
+$aspireDir = & "$PSScriptRoot\net_aspire_workload.ps1" -WorkloadDrive $WorkloadDrive -SdkVersion $SdkVersion
 "-- Cloning dotnet/aspire repository" | log
 Set-Location (Split-Path -Parent $aspireDir)
 git clone https://github.com/dotnet/aspire.git
@@ -191,6 +201,16 @@ checkGitClone $lastexitcode $aspireDir
 checkSetLocation $aspireDir
 git checkout v9.4.2
 check($lastexitcode)
+
+# Pin the build SDK; rollForward=disable fails the build instead of silently using another SDK.
+$globalJson = Join-Path $aspireDir "global.json"
+$config = Get-Content -LiteralPath $globalJson -Raw | ConvertFrom-Json
+$config.sdk.version = $SdkVersion
+$config.sdk.rollForward = "disable"
+$config.sdk.allowPrerelease = $SdkVersion.Contains("-")
+$config.tools.dotnet = $SdkVersion
+$config | ConvertTo-Json -Depth 100 | Set-Content -LiteralPath $globalJson -Encoding utf8
+"-- Pinned $globalJson to .NET SDK $SdkVersion (rollForward=disable)" | log
 
 # -------------------------------------------------------------------
 # ARM64 workaround: remove incompatible .NET Core 2.0.9 runtime
@@ -231,6 +251,13 @@ if ($WorkloadDrive) {
     $env:DOTNET_INSTALL_DIR = "C:\Program Files\dotnet"
 }
 "-- Set DOTNET_INSTALL_DIR=$($env:DOTNET_INSTALL_DIR) to use system SDK" | log
+
+$activeSdk = (dotnet --version 2>&1 | Out-String).Trim()
+if ($activeSdk -ne $SdkVersion) {
+    " ERROR - Expected .NET SDK $SdkVersion in $aspireDir, dotnet --version returned '$activeSdk'" | log
+    Exit 1
+}
+"-- Active SDK version: $activeSdk" | log
 
 # -------------------------------------------------------------------
 # Increase Playwright browser download timeout (default is too short for slow CDN)

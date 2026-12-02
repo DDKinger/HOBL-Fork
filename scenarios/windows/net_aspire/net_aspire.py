@@ -17,6 +17,8 @@ class NetAspire(core.app_scenario.Scenario):
 
     module = __module__.split('.')[-1]
     prep_version = "9"
+    # The build SDK this branch pins in global.json (the only line that differs between the SDK branches).
+    sdk_version = "10.0.100-preview.5.25277.114"
     resources = module + "_resources"
 
 
@@ -40,8 +42,8 @@ class NetAspire(core.app_scenario.Scenario):
             # The HOBL script drive (normally C:) is the original layout: same paths, caches and prep.
             if drive == ntpath.splitdrive(self.dut_exec_path)[0].upper():
                 drive = ""
-        self.drive_arg = f" -WorkloadDrive {drive}" if drive else ""
-        prep_suffix = self.prep_version + (f"_{drive[0]}" if drive else "")
+        self.script_args = f" -SdkVersion {self.sdk_version}" + (f" -WorkloadDrive {drive}" if drive else "")
+        prep_suffix = f"{self.prep_version}_dotnet{self.sdk_version.split('.')[0]}" + (f"_{drive[0]}" if drive else "")
 
         self.target = f"{self.dut_exec_path}\\{self.resources}"
 
@@ -57,7 +59,7 @@ class NetAspire(core.app_scenario.Scenario):
             # Excute prep script
             logging.info("Executing prep, this make take 10-15 minutes...")
             try:
-                self._call(["pwsh", f"{self.target}\\{self.module}_prep.ps1{self.drive_arg}"])
+                self._call(["pwsh", f"{self.target}\\{self.module}_prep.ps1{self.script_args}"])
             finally:
                 self._copy_data_from_remote(self.result_dir)
             self.createPrepStatusControlFile(prep_suffix)
@@ -71,7 +73,7 @@ class NetAspire(core.app_scenario.Scenario):
         binlog_arg = " -binlog" if Params.get(self.module, 'binlog') == '1' else ""
         for i in range(int(self.loops)):
             logging.info(f"Running loop {i + 1}")
-            self._call(["pwsh", f"{self.target}\\{self.module}_run.ps1 -startTime {start_time}{self.drive_arg}{binlog_arg}"])
+            self._call(["pwsh", f"{self.target}\\{self.module}_run.ps1 -startTime {start_time}{self.script_args}{binlog_arg}"])
 
 
     def tearDown(self):
@@ -80,7 +82,7 @@ class NetAspire(core.app_scenario.Scenario):
         core.app_scenario.Scenario.tearDown(self)
 
         logging.info("Executing teardown script.")
-        self._call(["pwsh", f"{self.target}\\{self.module}_teardown.ps1{self.drive_arg}"])
+        self._call(["pwsh", f"{self.target}\\{self.module}_teardown.ps1{self.script_args}"])
 
 
     def kill(self):
