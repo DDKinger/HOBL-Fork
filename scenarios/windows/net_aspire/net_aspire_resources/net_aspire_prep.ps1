@@ -194,7 +194,7 @@ check($lastexitcode)
 $aspireDir = & "$PSScriptRoot\net_aspire_workload.ps1" -WorkloadDrive $WorkloadDrive -SdkVersion $SdkVersion
 "-- Cloning dotnet/aspire repository" | log
 Set-Location (Split-Path -Parent $aspireDir)
-git clone https://github.com/dotnet/aspire.git
+git clone https://github.com/dotnet/aspire.git $aspireDir
 checkGitClone $lastexitcode $aspireDir
 
 "-- Checking out tag v9.4.2" | log
