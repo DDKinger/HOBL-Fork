@@ -1251,10 +1251,11 @@ class Scenario(unittest.TestCase):
                         self.dut_data_path, self.testname + ".etl")
 
                     logging.info("Ending trace and saving at: " + outfile)
+                    stop_args = " -skipPdbGen" if Params.get('global', 'trace_skip_pdbgen') == '1' else ""
                     if Params.get('global', 'trace_filemode') == '1':
-                        self._call(["cmd.exe", f"/c wpr.exe -stop {outfile} -compress"])
+                        self._call(["cmd.exe", f"/c wpr.exe -stop {outfile} -compress{stop_args}"])
                     else:
-                        self._call(["cmd.exe", f"/c wpr.exe -stop {outfile} -compress"])
+                        self._call(["cmd.exe", f"/c wpr.exe -stop {outfile} -compress{stop_args}"])
                 self.trace_started = False
 
         # Stop config info
