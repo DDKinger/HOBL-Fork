@@ -99,6 +99,7 @@ params.setDefault('global', 'attempts', '1', desc="How many times to re-attempt 
 params.setDefault('global', 'tools', '', desc="Space-separated list of tools to run with each non-prep scenario.", multiple=True)
 params.setDefault('global', 'prep_tools', '', desc="Space-separated list of tools to run with each prep scenario.", multiple=True)
 params.setDefault('global', 'trace_filemode', '1', desc="Whether to run ETL traces in filemode (1) or memory mode (0).", valOptions=["1", "0"])
+params.setDefault('global', 'trace_skip_pdbgen', '0', desc="Skip generation of NGEN/embedded PDB folders when stopping ETL traces (1). Avoids long-path copy failures with managed-code traces.", valOptions=["0", "1"])
 params.setDefault('global', 'typing_delay', '200', desc="Milliseconds between injected key strokes.")
 params.setDefault('global', 'local_execution', '0')
 params.setDefault('global', 'phase_reporting', '0')

@@ -1,13 +1,15 @@
 # Copyright (c) Microsoft. All rights reserved.
 # Licensed under the MIT license. See LICENSE file in the project root for full license information.
 
-# Returns the Aspire checkout (<drive>\aspire). With -WorkloadDrive, NuGet caches, TEMP and
-# the .NET install (a prep-time copy of C:\Program Files\dotnet) used by this process also
-# move to that drive so the whole build I/O stays on it.
-param([string]$WorkloadDrive = "")
+# Returns the Aspire checkout for the pinned SDK (<drive>\aspire_dotnet<major>, a sibling of the
+# default <drive>\aspire so each SDK keeps its own global.json). With -WorkloadDrive, NuGet
+# caches, TEMP and the .NET install (a prep-time copy of C:\Program Files\dotnet) used by this
+# process also move to that drive so the whole build I/O stays on it.
+param([string]$WorkloadDrive = "", [Parameter(Mandatory)][string]$SdkVersion)
 
+$checkoutName = "aspire_dotnet$($SdkVersion.Split('.')[0])"
 if (-not $WorkloadDrive) {
-    return "$(Split-Path -Qualifier $PSScriptRoot)\aspire"
+    return "$(Split-Path -Qualifier $PSScriptRoot)\$checkoutName"
 }
 if ($WorkloadDrive -notmatch '\A[A-Za-z]:\z' -or -not (Test-Path -LiteralPath "$WorkloadDrive\")) {
     " ERROR - Aspire workload drive not found: $WorkloadDrive" | log
@@ -24,4 +26,4 @@ $env:Path = "$env:DOTNET_ROOT;$env:Path"
 New-Item -ItemType Directory -Force -Path $env:NUGET_PACKAGES, $env:NUGET_HTTP_CACHE_PATH, $env:TEMP | Out-Null
 "-- Aspire workload drive: $WorkloadDrive ($((Get-Volume -DriveLetter $WorkloadDrive[0]).FileSystem)); .NET, NuGet packages, HTTP cache and TEMP under $cache" | log
 "-- fsutil devdrv query ${WorkloadDrive} -> $((fsutil devdrv query $WorkloadDrive 2>&1 | Out-String).Trim() -replace '\s*\r?\n\s*', ' ')" | log
-return "$WorkloadDrive\aspire"
+return "$WorkloadDrive\$checkoutName"
