@@ -53,13 +53,23 @@ class ScenarioConfigurationTestCase(unittest.TestCase):
         for name in ('_upload', '_call', '_copy_data_from_remote', 'createPrepStatusControlFile'):
             setattr(self.scenario, name, Mock())
 
+    def assert_resources_refreshed(self, run_script_option=True):
+        resources = f'scenarios\\{self.resource_platform}\\{self.scenario.module}\\{self.scenario.resources}'
+        if self.platform == 'Windows':
+            self.scenario._upload.assert_called_once_with(resources, self.scenario.dut_exec_path)
+        elif run_script_option:
+            self.scenario._upload.assert_called_once_with(
+                f'{resources}\\{self.scenario.module}_run.sh', self.scenario.target, check_modified=False)
+        else:
+            self.scenario._upload.assert_not_called()
+
 
 class BinlogConfigurationTests(ScenarioConfigurationTestCase):
     def test_default_preserves_existing_run_command_and_prep(self):
         self.scenario.setUp()
         self.scenario._call.reset_mock()
         self.scenario.runTest()
-        self.scenario._upload.assert_not_called()
+        self.assert_resources_refreshed(run_script_option=False)
         self.assertEqual(self.scenario._call.call_count, 2)
         for call in self.scenario._call.call_args_list:
             self.assertNotIn(self.binlog_switch, call.args[0][1])
@@ -68,10 +78,7 @@ class BinlogConfigurationTests(ScenarioConfigurationTestCase):
     def test_enabled_refreshes_prepared_dut_script_and_forwards_each_loop(self):
         self.values['binlog'] = '1'
         self.scenario.setUp()
-        extension = 'ps1' if self.platform == 'Windows' else 'sh'
-        self.scenario._upload.assert_called_once_with(
-            f'scenarios\\{self.resource_platform}\\{self.scenario.module}\\{self.scenario.resources}\\{self.scenario.module}_run.{extension}',
-            self.scenario.target, check_modified=False)
+        self.assert_resources_refreshed()
         self.scenario.createPrepStatusControlFile.assert_not_called()
         self.scenario._call.reset_mock()
         self.scenario.runTest()
@@ -108,10 +115,7 @@ class WindowsBuildExperimentConfigurationTests(ScenarioConfigurationTestCase):
                 self.setUp()
                 self.values.update(skip_playwright_browser_install=skip, max_cpu_count=max_cpu_count, binlog=binlog)
                 self.scenario.setUp()
-                extension = 'ps1' if self.platform == 'Windows' else 'sh'
-                self.scenario._upload.assert_called_once_with(
-                    f'scenarios\\{self.resource_platform}\\{self.scenario.module}\\{self.scenario.resources}\\{self.scenario.module}_run.{extension}',
-                    self.scenario.target, check_modified=False)
+                self.assert_resources_refreshed()
                 self.scenario.createPrepStatusControlFile.assert_not_called()
                 self.scenario._call.reset_mock()
                 self.scenario.runTest()
@@ -139,9 +143,7 @@ class ProtobufToolsCpuConfigurationTests(ScenarioConfigurationTestCase):
                 self.setUp()
                 self.values['protobuf_tools_cpu'] = cpu
                 self.scenario.setUp()
-                self.scenario._upload.assert_called_once_with(
-                    r'scenarios\windows\net_aspire\net_aspire_resources\net_aspire_run.ps1',
-                    self.scenario.target, check_modified=False)
+                self.assert_resources_refreshed()
                 self.scenario.createPrepStatusControlFile.assert_not_called()
                 self.scenario._call.assert_not_called()
                 self.scenario.runTest()
@@ -172,9 +174,7 @@ class DirectSchemaConfigurationTests(ScenarioConfigurationTestCase):
     def test_enabled_on_prepared_dut_uploads_script_and_targets_and_forwards_opt_in(self):
         self.values['direct_schema_exec'] = '1'
         self.scenario.setUp()
-        resources = r'scenarios\windows\net_aspire\net_aspire_resources'
-        uploaded = {call.args[0] for call in self.scenario._upload.call_args_list}
-        self.assertEqual(uploaded, {resources + r'\net_aspire_run.ps1', resources + r'\DirectSchemaExec.targets'})
+        self.assert_resources_refreshed()
         self.scenario.createPrepStatusControlFile.assert_not_called()
         self.scenario.runTest()
         self.assertEqual(self.scenario._call.call_count, 2)

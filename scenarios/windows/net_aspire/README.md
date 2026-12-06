@@ -96,8 +96,10 @@ identical when comparing experiments; logging overhead is included in build time
 Binary logs are collected with the scenario results:
 `net_aspire_build_<timestamp>.binlog` in `<drive>\hobl_data` on Windows and
 `mac_net_aspire_build_<timestamp>_<pid>.binlog` in `/Users/Shared/hobl_data` on macOS.
-For DUTs already prepared with this SDK version, enabling an option refreshes only
-the run script; toggling the options does not require another prep version bump.
+On Windows, every run refreshes the full `net_aspire_resources` folder on the DUT,
+so scripts left by another HOBL branch cannot be reused. On macOS, enabling an
+option refreshes only the run script. Toggling the options does not require
+another prep version bump.
 
 Standalone Windows runs accept `-binlog`, `-skipPlaywrightBrowserInstall`, and
 `-maxCpuCount 12` on `net_aspire_run.ps1`. For the Windows SchemaGenerator A/B,

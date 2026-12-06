@@ -46,13 +46,13 @@ class NetAspire(core.app_scenario.Scenario):
 
         self.target = f"{self.dut_exec_path}\\{self.resources}"
 
+        # Prep status is per drive, but other HOBL branches can leave incompatible scripts on a shared DUT.
+        logging.info(f"Uploading test files to {self.target}")
+        self._upload(f"scenarios\\windows\\{self.module}\\{self.resources}", self.dut_exec_path)
+
         # Test if already set up
         if self.checkPrepStatus([self.module + self.prep_version]):
             logging.info("Preparing for first use.")
-
-            # Copy over resources to DUT
-            logging.info(f"Uploading test files to {self.target}")
-            self._upload(f"scenarios\\windows\\{self.module}\\{self.resources}", self.dut_exec_path)
 
             # Excute prep script
             logging.info("Executing prep, this make take 10-15 minutes...")
@@ -61,12 +61,6 @@ class NetAspire(core.app_scenario.Scenario):
             finally:
                 self._copy_data_from_remote(self.result_dir)
             self.createPrepStatusControlFile(self.prep_version)
-        else:
-            resources_dir = f"scenarios\\windows\\{self.module}\\{self.resources}"
-            if self.binlog or self.skip_playwright_browser_install or self.max_cpu_count or self.direct_schema_exec or self.protobuf_tools_cpu != 'default':
-                self._upload(f"{resources_dir}\\{self.module}_run.ps1", self.target, check_modified=False)
-            if self.direct_schema_exec:
-                self._upload(f"{resources_dir}\\DirectSchemaExec.targets", self.target, check_modified=False)
 
         # Call base class setUp() to dump config, call tool callbacks, and start measurment
         core.app_scenario.Scenario.setUp(self)
