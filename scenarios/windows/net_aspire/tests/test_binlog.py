@@ -357,7 +357,7 @@ exit $LASTEXITCODE
                 self.assertFalse((self.root / 'dotnet-calls.jsonl').exists())
 
     def stage_codegen_tool(self, name, machine=0xAA64):
-        tool_dir = self.root / 'hobl_bin' / 'grpc-tools-arm64' / '2.72.0'
+        tool_dir = self.root / 'hobl_bin' / 'grpc-tools-arm64' / '2.86.0'
         tool_dir.mkdir(parents=True, exist_ok=True)
         header = bytearray(70)
         struct.pack_into('<H', header, 0, 0x5A4D)

@@ -116,11 +116,12 @@ use `binlog=0` for both groups when comparing build time without logging overhea
 On Windows ARM64, both x86 and x64 tools are emulated, not native ARM64 tools.
 
 For `net_aspire:protobuf_tools_cpu=arm64` (standalone: `-protobufToolsCpu arm64`),
-extract the same-version Windows ARM64 codegen bundle so that `protoc.exe` and
+extract the Grpc.Tools 2.86.0 Windows ARM64 codegen bundle so that `protoc.exe` and
 `grpc_csharp_plugin.exe` are directly under
-`<drive>\hobl_bin\grpc-tools-arm64\2.72.0` on the DUT. Use the same drive as the
-scenario script. The bundle must be built from the source pinned by Grpc.Tools
-2.72.0; use this experimental mode with a workload that restores that version.
+`<drive>\hobl_bin\grpc-tools-arm64\2.86.0` on the DUT. Use the same drive as the
+scenario script. This does not upgrade the NuGet package restored by Aspire.
+For a same-version architecture comparison, use a workload that restores
+Grpc.Tools 2.86.0 for both runs.
 The run script rejects missing or non-ARM64 executables before clean/restore
 and passes their absolute paths only to the timed build. It does not change
 the NuGet cache, `global.json`, or the system environment. No re-prep is needed.

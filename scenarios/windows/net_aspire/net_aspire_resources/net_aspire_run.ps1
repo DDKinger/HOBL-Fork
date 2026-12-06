@@ -133,12 +133,12 @@ function Test-Arm64Executable {
 Write-RunPhaseMarker "phase.run_prep.start"
 
 if ($protobufToolsCpu -eq "arm64") {
-    $arm64ToolsDir = "$scriptDrive\hobl_bin\grpc-tools-arm64\2.72.0"
+    $arm64ToolsDir = "$scriptDrive\hobl_bin\grpc-tools-arm64\2.86.0"
     $arm64Protoc = Join-Path $arm64ToolsDir "protoc.exe"
     $arm64GrpcPlugin = Join-Path $arm64ToolsDir "grpc_csharp_plugin.exe"
     foreach ($toolPath in @($arm64Protoc, $arm64GrpcPlugin)) {
         if (-not (Test-Path -LiteralPath $toolPath -PathType Leaf)) {
-            " ERROR - Native Grpc.Tools 2.72.0 tool not found: $toolPath. Extract the Windows ARM64 codegen bundle to $arm64ToolsDir." | log
+            " ERROR - Native Grpc.Tools 2.86.0 tool not found: $toolPath. Extract the Windows ARM64 codegen bundle to $arm64ToolsDir." | log
             Exit 1
         }
         try {
