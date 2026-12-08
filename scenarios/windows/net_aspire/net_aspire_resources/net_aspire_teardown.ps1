@@ -2,7 +2,8 @@
 # Licensed under the MIT license. See LICENSE file in the project root for full license information.
 
 param(
-    [string]$logFile = ""
+    [string]$logFile = "",
+    [string]$WorkloadDrive = ""
 )
 
 $scriptDrive = Split-Path -Qualifier $PSScriptRoot
@@ -63,7 +64,7 @@ if (Test-Path $defenderExclusionStateFile) {
     }
 }
 
-$aspireDir = "$scriptDrive\aspire_v17"
+$aspireDir = & "$PSScriptRoot\net_aspire_workload.ps1" -WorkloadDrive $WorkloadDrive -ErrorAction Stop
 if (Test-Path $aspireDir) {
     "-- Cleaning Aspire build artifacts" | log
     Set-Location $aspireDir

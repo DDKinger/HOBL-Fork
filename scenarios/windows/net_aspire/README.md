@@ -9,6 +9,16 @@ source (tag `v17.0.0`). It restores, cleans, then performs a no-restore rebuild 
 - winget: .NET SDK 11.0.100, .NET SDK 10, Git
 - Clones `dotnet/aspire` @ `v17.0.0` to `<drive>\aspire_v17` (separate from the v9.4.2 checkout in `<drive>\aspire`)
 
+## Choose the build drive (e.g. NTFS vs ReFS)
+
+Set `net_aspire:workload_drive=E:` (also accepts `E`, `e:` and `E:\`).
+The checkout moves to `E:\aspire_v17`; NuGet packages, HTTP cache, TEMP and a prep-time
+copy of the discovered .NET install move to `E:\aspire_cache`. Re-run prep after changing
+the installed SDKs. Each phase logs the filesystem and Dev Drive status.
+HOBL scripts, logs and results stay on the original drive; build timing is unchanged.
+Prep is tracked per drive (`net_aspire17_E`). An empty value or the HOBL script drive
+keeps the existing paths, caches and `net_aspire17` prep marker. macOS is unchanged.
+
 ## Run it standalone (Windows)
 
 ```powershell
