@@ -47,6 +47,12 @@ dotnet build Aspire.slnx --no-restore
   interrupted run). Requires an elevated session; paths already excluded are left unchanged.
   `defender_exclusion=2` also adds process exclusions for the active SDK's build processes
   (`dotnet.exe`, `MSBuild.exe`, `Roslyn\bincore\VBCSCompiler.exe` and `csc.exe`).
+- Experiment: `net_aspire:vbcs_shards=N` spreads compilations over N compiler servers instead of one.
+  `net_aspire_resources\vbcs_shards.targets` is imported into every project through
+  `CustomAfterMicrosoftCommonTargets` and sets `SharedCompilationId` (the compiler server pipe name) from a
+  stable hash of the project name, so each shard runs its own VBCSCompiler process. The run log records how
+  many VBCSCompiler processes exist after each build. Leftover shard servers are stopped whenever the build
+  servers are restarted. No re-prep needed.
 - `net_aspire:skip_playwright_browser_install=1` adds `-p:InstallBrowsersForPlaywright=false` to
   the timed build, matching microsoft/aspire#22815. The default `0` keeps the Aspire v17.0.0
   local Windows behavior, which runs the Playwright browser installer after build. No re-prep needed.

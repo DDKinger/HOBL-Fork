@@ -8,6 +8,7 @@ param(
     [switch]$binlog,
     [switch]$defenderExclusion,
     [switch]$defenderProcessExclusion,
+    [int]$vbcsShards = 0,
     [switch]$skipPlaywrightBrowserInstall,
     [int]$maxCpuCount = 0,
     [string]$buildEnv = "",
@@ -277,11 +278,23 @@ $vbcsBackupFile = "$scriptDrive\hobl_bin\net_aspire_vbcs_original.dll"
 $vbcsPatchFile = "$PSScriptRoot\vbcs_patch\VBCSCompiler.dll"
 $vbcsPatchRoslynVersion = "5.12.0-1.26529.118+297acf930fb0f5c07fd4e51d78e521b4ad2e5d1f"
 
+function stopCompilerServers {
+    # dotnet build-server shutdown only reaches the compiler server on the default pipe name; servers started for
+    # -vbcsShards pipe names keep running (and keep VBCSCompiler.dll open), so stop any that are left.
+    dotnet build-server shutdown 2>&1 | Out-Null
+    $servers = @(Get-Process -Name VBCSCompiler -ErrorAction SilentlyContinue)
+    if ($servers.Count -gt 0) {
+        "   Stopping $($servers.Count) remaining VBCSCompiler process(es)" | log
+        $servers | Stop-Process -Force -ErrorAction SilentlyContinue
+        $servers | ForEach-Object { $_.WaitForExit(10000) | Out-Null }
+    }
+}
+
 function restoreVbcs {
     if (-not (Test-Path $vbcsStateFile)) { return }
     $target, $originalHash = (Get-Content $vbcsStateFile -Raw).Trim() -split "`t"
     "-- Restoring the SDK's original VBCSCompiler.dll: $target" | log
-    dotnet build-server shutdown 2>&1 | Out-Null
+    stopCompilerServers
     try {
         Copy-Item $vbcsBackupFile $target -Force -ErrorAction Stop
     } catch {
@@ -314,7 +327,7 @@ function applyVbcsPatch {
         Exit 1
     }
     "-- Applying patched VBCSCompiler.dll to $target" | log
-    dotnet build-server shutdown 2>&1 | Out-Null
+    stopCompilerServers
     # Record before replacing so an interrupted run can still be restored.
     Copy-Item $target $vbcsBackupFile -Force
     Set-Content -Path $vbcsStateFile -Value "$target`t$((Get-FileHash $target -Algorithm SHA256).Hash)" -Encoding utf8 -NoNewline
@@ -440,10 +453,23 @@ if ($buildEnv) {
         "-- Build environment: $name=$value" | log
     }
 }
+if ($vbcsShards -gt 1) {
+    $shardTargets = "$PSScriptRoot\vbcs_shards.targets"
+    if (-not (Test-Path $shardTargets)) {
+        " ERROR - Compiler server shard targets not found: $shardTargets" | log
+        Exit 1
+    }
+    # vbcs_shards.targets sets SharedCompilationId (the compiler server pipe name) from a stable hash of the project
+    # name, so compilations are spread over this many VBCSCompiler processes.
+    $env:CustomAfterMicrosoftCommonTargets = $shardTargets
+    $env:NET_ASPIRE_VBCS_SHARDS = "$vbcsShards"
+    "-- Compiler server shards: $vbcsShards (CustomAfterMicrosoftCommonTargets=$shardTargets)" | log
+}
 if ($shutdownBuildServers) {
     # MSBuild nodes and VBCSCompiler outlive a build; restart them so they start with this run's environment.
     "-- Shutting down MSBuild nodes and compiler servers" | log
     dotnet build-server shutdown 2>&1 | ForEach-Object { "   $_" | log }
+    stopCompilerServers
 }
 
 # ============================================================================
@@ -499,6 +525,7 @@ $buildDuration = Measure-Command {
 check($lastexitcode)
 removeDefenderExclusions
 restorePowerSettings
+"-- VBCSCompiler processes after build: $(@(Get-Process -Name VBCSCompiler -ErrorAction SilentlyContinue).Count)" | log
 
 $buildTime = [math]::Round($buildDuration.TotalSeconds, 2)
 "-- net_aspire build completed in ${buildTime}s" | log
