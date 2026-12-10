@@ -4,9 +4,10 @@
     The Csc/Vbc tasks use SharedCompilationId as the compiler server pipe name and start a server for a pipe name
     that has none, so each shard runs its own VBCSCompiler process (own GC heap and thread pool). Projects are
     assigned by a stable hash of the project name. The run script imports this file into every project through
-    CustomAfterMicrosoftCommonTargets (Aspire and Arcade leave it at the SDK default) and sets NET_ASPIRE_VBCS_SHARDS.
+    CustomAfterMicrosoftCommonTargets (Aspire and Arcade leave it at the SDK default) and sets NET_ASPIRE_VBCS_SHARDS;
+    the optional NET_ASPIRE_VBCS_TAG prefix lets a run start fresh servers instead of reusing ones left by an earlier run.
   -->
   <PropertyGroup Condition="'$(SharedCompilationId)' == '' and '$(NET_ASPIRE_VBCS_SHARDS)' != '' and '$(NET_ASPIRE_VBCS_SHARDS)' != '0' and '$(NET_ASPIRE_VBCS_SHARDS)' != '1'">
-    <SharedCompilationId>net-aspire-vbcs-$([System.Math]::Abs($([MSBuild]::Modulo($([MSBuild]::StableStringHash($(MSBuildProjectName))), $(NET_ASPIRE_VBCS_SHARDS)))))</SharedCompilationId>
+    <SharedCompilationId>net-aspire-vbcs-$(NET_ASPIRE_VBCS_TAG)$([System.Math]::Abs($([MSBuild]::Modulo($([MSBuild]::StableStringHash($(MSBuildProjectName))), $(NET_ASPIRE_VBCS_SHARDS)))))</SharedCompilationId>
   </PropertyGroup>
 </Project>

@@ -167,7 +167,15 @@ if [ "$VBCS_SHARDS" -gt 1 ]; then
     # project name, so compilations are spread over this many VBCSCompiler processes.
     export CustomAfterMicrosoftCommonTargets="$SHARD_TARGETS"
     export NET_ASPIRE_VBCS_SHARDS="$VBCS_SHARDS"
-    log "-- Compiler server shards: $VBCS_SHARDS (CustomAfterMicrosoftCommonTargets=$SHARD_TARGETS)"
+    # build-server shutdown cannot reach shard servers and process listing does not see them under the HOBL agent,
+    # so the first loop of a run picks a new pipe-name tag: each run starts its own shard servers with this run's
+    # environment, like the default server after build-server shutdown. Later loops reuse the tag.
+    VBCS_TAG_FILE="/Users/Shared/hobl_bin/mac_net_aspire_vbcs_tag"
+    if [ "$SHUTDOWN_BUILD_SERVERS" -eq 1 ] || [ ! -f "$VBCS_TAG_FILE" ]; then
+        date +%s > "$VBCS_TAG_FILE"
+    fi
+    export NET_ASPIRE_VBCS_TAG="$(cat "$VBCS_TAG_FILE")-"
+    log "-- Compiler server shards: $VBCS_SHARDS, pipe names net-aspire-vbcs-${NET_ASPIRE_VBCS_TAG}N (CustomAfterMicrosoftCommonTargets=$SHARD_TARGETS)"
 fi
 if [ "$SHUTDOWN_BUILD_SERVERS" -eq 1 ]; then
     # MSBuild nodes and VBCSCompiler outlive a build; restart them so they start with this run's environment.
@@ -226,7 +234,7 @@ check_status "Building .NET Aspire"
 parse_time_output "$LOG_DIR/mac_net_aspire_build_time.log" "build"
 
 log "-- net_aspire build ended"
-log "-- VBCSCompiler processes after build: $(pgrep -f 'VBCSCompiler.dll' | wc -l | tr -d ' ')"
+log "-- VBCSCompiler processes after build: $(ps -axww -o command= 2>/dev/null | grep -c '[V]BCSCompiler')"
 
 # ============================================================================
 # Calculate scenario_runtime and save metrics
