@@ -24,7 +24,7 @@ class NetAspire(core.app_scenario.Scenario):
     Params.setDefault(module, 'loops', '4')
     Params.setDefault(module, 'workload_drive', '', desc="Optional DUT drive for the Aspire checkout, NuGet caches and TEMP (e.g. E:). Default: the HOBL script drive.")
     Params.setDefault(module, 'binlog', '0', desc="Collect an MSBuild binary log for each build (adds overhead).", valOptions=['0', '1'])
-    Params.setDefault(module, 'defender_exclusion', '0', desc="Experiment: temporarily exclude the Aspire checkout, NuGet cache and dotnet install from Microsoft Defender during each run (requires admin; removed afterwards).", valOptions=['0', '1'])
+    Params.setDefault(module, 'defender_exclusion', '0', desc="Experiment: temporarily exclude the Aspire checkout, NuGet cache and dotnet install from Microsoft Defender during each run (requires admin; removed afterwards). 2 = also exclude the build processes (dotnet, MSBuild, VBCSCompiler, csc).", valOptions=['0', '1', '2'])
     Params.setDefault(module, 'skip_playwright_browser_install', '0', desc="Skip Playwright browser installation during the timed build, matching microsoft/aspire#22815 (0 = install, the Aspire v17.0.0 local Windows default).", valOptions=['0', '1'])
     Params.setDefault(module, 'max_cpu_count', '0', desc="Experiment: limit MSBuild worker nodes for the timed build (-maxcpucount:N). 0 = MSBuild default (one node per logical CPU).")
     Params.setDefault(module, 'build_env', '', desc="Experiment: comma-separated NAME=VALUE environment variables for clean/restore/build, e.g. DOTNET_ThreadPool_UnfairSemaphoreSpinLimit=0. Build servers are restarted before the first loop so they pick the values up.")
@@ -37,7 +37,9 @@ class NetAspire(core.app_scenario.Scenario):
         self.platform = Params.get('global', 'platform')
         self.loops = Params.get(self.module, 'loops')
         self.binlog = Params.get(self.module, 'binlog') == '1'
-        self.defender_exclusion = Params.get(self.module, 'defender_exclusion') == '1'
+        self.defender_exclusion = Params.get(self.module, 'defender_exclusion').strip()
+        if self.defender_exclusion not in ('0', '1', '2'):
+            raise ValueError(f"{self.module}:defender_exclusion must be 0, 1 or 2, got {self.defender_exclusion!r}.")
         self.skip_playwright_browser_install = Params.get(self.module, 'skip_playwright_browser_install') == '1'
         self.max_cpu_count = int(Params.get(self.module, 'max_cpu_count'))
         if self.max_cpu_count < 0:
@@ -86,8 +88,10 @@ class NetAspire(core.app_scenario.Scenario):
     def runTest(self):
         start_time = datetime.now().astimezone().isoformat()
         run_args = self.drive_arg + (" -binlog" if self.binlog else "")
-        if self.defender_exclusion:
+        if self.defender_exclusion != '0':
             run_args += " -defenderExclusion"
+        if self.defender_exclusion == '2':
+            run_args += " -defenderProcessExclusion"
         if self.skip_playwright_browser_install:
             run_args += " -skipPlaywrightBrowserInstall"
         if self.max_cpu_count > 0:
