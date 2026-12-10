@@ -16,13 +16,13 @@ from datetime import datetime
 class NetAspire(core.app_scenario.Scenario):
 
     module = __module__.split('.')[-1]
-    prep_version = "17"
+    prep_version = "18"
     resources = module + "_resources"
 
 
     # Set default parameters
     Params.setDefault(module, 'loops', '4')
-    Params.setDefault(module, 'workload_drive', '', desc="Optional DUT drive for the Aspire checkout, .NET, NuGet caches and TEMP (e.g. E:). Default: the HOBL script drive.")
+    Params.setDefault(module, 'workload_drive', '', desc="Optional DUT drive for the Aspire checkout, NuGet caches and TEMP (e.g. E:). Default: the HOBL script drive.")
     Params.setDefault(module, 'binlog', '0', desc="Collect an MSBuild binary log for each build (adds overhead).", valOptions=['0', '1'])
     Params.setDefault(module, 'defender_exclusion', '0', desc="Experiment: temporarily exclude the Aspire checkout, NuGet cache and dotnet install from Microsoft Defender during each run (requires admin; removed afterwards).", valOptions=['0', '1'])
     Params.setDefault(module, 'skip_playwright_browser_install', '0', desc="Skip Playwright browser installation during the timed build, matching microsoft/aspire#22815 (0 = install, the Aspire v17.0.0 local Windows default).", valOptions=['0', '1'])
