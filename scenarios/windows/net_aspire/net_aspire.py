@@ -16,7 +16,7 @@ from datetime import datetime
 class NetAspire(core.app_scenario.Scenario):
 
     module = __module__.split('.')[-1]
-    prep_version = "18"
+    prep_version = "17"
     resources = module + "_resources"
 
 

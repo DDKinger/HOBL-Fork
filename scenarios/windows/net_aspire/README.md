@@ -15,8 +15,8 @@ Set `net_aspire:workload_drive=E:` (also accepts `E`, `e:` and `E:\`).
 The checkout moves to `E:\aspire_v17`; NuGet packages, HTTP cache and TEMP move to `E:\aspire_cache`.
 The .NET SDK stays in its system install location. Each phase logs the filesystem and Dev Drive status.
 HOBL scripts, logs and results stay on the original drive; build timing is unchanged.
-Prep is tracked per drive (`net_aspire18_E`). An empty value or the HOBL script drive
-keeps the existing paths, caches and `net_aspire18` prep marker. macOS is unchanged.
+Prep is tracked per drive (`net_aspire17_E`). An empty value or the HOBL script drive
+keeps the existing paths, caches and `net_aspire17` prep marker. macOS is unchanged.
 
 ## Run it standalone (Windows)
 
