@@ -7,6 +7,7 @@
 
 import logging
 import os
+import re
 import core.app_scenario
 from core.parameters import Params
 import time
@@ -22,6 +23,7 @@ class MacNetAspire(core.app_scenario.Scenario):
     Params.setDefault(module, 'loops', '4')
     Params.setDefault(module, 'binlog', '0', desc="Collect an MSBuild binary log for each build (adds overhead).", valOptions=['0', '1'])
     Params.setDefault(module, 'max_cpu_count', '0', desc="Experiment: limit MSBuild worker nodes for the timed build (-maxcpucount:N). 0 = MSBuild default (one node per logical CPU).")
+    Params.setDefault(module, 'build_env', '', desc="Experiment: comma-separated NAME=VALUE environment variables for clean/restore/build, e.g. DOTNET_ThreadPool_UnfairSemaphoreSpinLimit=0. Build servers are restarted before the first loop so they pick the values up.")
 
 
     def setUp(self):
@@ -32,6 +34,9 @@ class MacNetAspire(core.app_scenario.Scenario):
         self.max_cpu_count = int(Params.get(self.module, 'max_cpu_count'))
         if self.max_cpu_count < 0:
             raise ValueError(f"{self.module}:max_cpu_count must be 0 (MSBuild default) or a positive node count, got {self.max_cpu_count}.")
+        self.build_env = Params.get(self.module, 'build_env').strip()
+        if self.build_env and not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*=[^,\s"\']*(,[A-Za-z_][A-Za-z0-9_]*=[^,\s"\']*)*', self.build_env):
+            raise ValueError(f"{self.module}:build_env must be comma-separated NAME=VALUE pairs without spaces, got {self.build_env!r}.")
 
         self.target = f"{self.dut_exec_path}/{self.resources}"
 
@@ -70,9 +75,13 @@ class MacNetAspire(core.app_scenario.Scenario):
         run_args = " --binlog" if self.binlog else ""
         if self.max_cpu_count > 0:
             run_args += f" --max-cpu-count {self.max_cpu_count}"
+        if self.build_env:
+            run_args += f" --build-env {self.build_env}"
         for i in range(int(self.loops)):
             logging.info(f"Running loop {i + 1}")
-            self._call(["zsh", f"{self.target}/{self.module}_run.sh{run_args}"])
+            # Restart MSBuild nodes and compiler servers before the first (warm-up) loop so they run with this study's settings.
+            first_loop_args = " --shutdown-build-servers" if i == 0 else ""
+            self._call(["zsh", f"{self.target}/{self.module}_run.sh{run_args}{first_loop_args}"])
 
             # TODO: Do we need to call teardown script between each loop to clear cache?
 

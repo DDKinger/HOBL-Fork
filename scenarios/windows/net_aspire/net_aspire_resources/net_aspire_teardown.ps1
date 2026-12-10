@@ -64,6 +64,23 @@ if (Test-Path $defenderExclusionStateFile) {
     }
 }
 
+# Safety net: restore processor power settings left by an interrupted net_aspire_run.ps1 -powerPolicy run.
+$powerStateFile = "$scriptDrive\hobl_bin\net_aspire_power_settings.txt"
+if (Test-Path $powerStateFile) {
+    "-- Restoring leftover processor power settings" | log
+    $failed = $false
+    foreach ($line in @(Get-Content $powerStateFile | Where-Object { $_ })) {
+        $scheme, $alias, $value = $line -split '\s+'
+        powercfg /setacvalueindex $scheme SUB_PROCESSOR $alias $value 2>&1 | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            " ERROR - Failed to restore processor power setting $scheme $alias=$value" | log
+            $failed = $true
+        }
+    }
+    powercfg /setactive SCHEME_CURRENT 2>&1 | Out-Null
+    if (-not $failed) { Remove-Item $powerStateFile -Force }
+}
+
 $aspireDir = & "$PSScriptRoot\net_aspire_workload.ps1" -WorkloadDrive $WorkloadDrive -ErrorAction Stop
 if (Test-Path $aspireDir) {
     "-- Cleaning Aspire build artifacts" | log

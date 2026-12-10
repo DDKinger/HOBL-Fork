@@ -8,7 +8,11 @@ param(
     [switch]$binlog,
     [switch]$defenderExclusion,
     [switch]$skipPlaywrightBrowserInstall,
-    [int]$maxCpuCount = 0
+    [int]$maxCpuCount = 0,
+    [string]$buildEnv = "",
+    [ValidateSet("", "perf", "pcore")]
+    [string]$powerPolicy = "",
+    [switch]$shutdownBuildServers
 )
 
 # Require PowerShell > 7
@@ -102,6 +106,7 @@ function check {
     if ($code -ne 0) {
         " ERROR - Last command failed." | log
         removeDefenderExclusions
+        restorePowerSettings
         Exit 1
     }
 }
@@ -166,11 +171,97 @@ function addDefenderExclusions {
     "-- Defender exclusions in effect: $($paths -join '; ')" | log
 }
 
+# Processor power settings changed by -powerPolicy are recorded here ("<scheme> <alias> <original AC index>")
+# so they can be restored if a run is interrupted (the next run and the teardown script also check it).
+$powerStateFile = "$scriptDrive\hobl_bin\net_aspire_power_settings.txt"
+$powerSchemes = @("SCHEME_CURRENT", "OVERLAY_SCHEME_CURRENT")
+$powerAliases = @("PERFEPP", "PERFEPP1", "PROCTHROTTLEMIN", "PROCTHROTTLEMIN1", "PROCTHROTTLEMAX", "PROCTHROTTLEMAX1",
+    "CPMINCORES", "CPMINCORES1", "SCHEDPOLICY", "SHORTSCHEDPOLICY", "HETEROPOLICY", "PERFBOOSTMODE")
+
+# Returns the AC index of a processor power setting, or $null if the scheme does not define it.
+function getPowerAcIndex {
+    param([string]$scheme, [string]$alias)
+    $match = powercfg /qh $scheme SUB_PROCESSOR $alias 2>$null | Select-String -Pattern 'Current AC Power Setting Index:\s*0x([0-9a-fA-F]+)' | Select-Object -First 1
+    if ($match) { return [convert]::ToInt32($match.Matches[0].Groups[1].Value, 16) }
+    return $null
+}
+
+function logPowerSettings {
+    param([string]$label)
+    foreach ($scheme in $powerSchemes) {
+        $values = foreach ($alias in $powerAliases) {
+            $v = getPowerAcIndex $scheme $alias
+            "$alias=$(if ($null -eq $v) { 'n/a' } else { $v })"
+        }
+        "-- Processor power settings ($label, $scheme, AC): $($values -join ' ')" | log
+    }
+}
+
+function restorePowerSettings {
+    if (-not (Test-Path $powerStateFile)) { return }
+    "-- Restoring processor power settings changed by net_aspire" | log
+    $failed = $false
+    foreach ($line in @(Get-Content $powerStateFile | Where-Object { $_ })) {
+        $scheme, $alias, $value = $line -split '\s+'
+        powercfg /setacvalueindex $scheme SUB_PROCESSOR $alias $value 2>&1 | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            " ERROR - Failed to restore processor power setting $scheme $alias=$value" | log
+            $failed = $true
+        }
+    }
+    powercfg /setactive SCHEME_CURRENT 2>&1 | Out-Null
+    if (-not $failed) { Remove-Item $powerStateFile -Force }
+}
+
+function applyPowerPolicy {
+    param([string]$policy)
+    $targets = [ordered]@{ PERFEPP = 0; PERFEPP1 = 0; PROCTHROTTLEMIN = 100; PROCTHROTTLEMIN1 = 100; CPMINCORES = 100; CPMINCORES1 = 100 }
+    if ($policy -eq "pcore") {
+        # Heterogeneous scheduling policy 1 = performant processors only.
+        $targets.SCHEDPOLICY = 1
+        $targets.SHORTSCHEDPOLICY = 1
+    }
+    $changes = @()
+    foreach ($scheme in $powerSchemes) {
+        foreach ($alias in $targets.Keys) {
+            $original = getPowerAcIndex $scheme $alias
+            if ($null -eq $original) {
+                if ($scheme -eq "SCHEME_CURRENT") {
+                    " ERROR - Processor power setting $alias is not available on this device." | log
+                    Exit 1
+                }
+                # The overlay does not define this setting, so the active scheme's value applies.
+                continue
+            }
+            $changes += [pscustomobject]@{ Scheme = $scheme; Alias = $alias; Original = $original; Value = $targets[$alias] }
+        }
+    }
+    # Record before changing so an interrupted run can still be restored.
+    Set-Content -Path $powerStateFile -Value ($changes | ForEach-Object { "$($_.Scheme) $($_.Alias) $($_.Original)" }) -Encoding utf8
+    foreach ($c in $changes) {
+        powercfg /setacvalueindex $c.Scheme SUB_PROCESSOR $c.Alias $c.Value 2>&1 | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            " ERROR - Failed to set processor power setting $($c.Scheme) $($c.Alias)=$($c.Value)" | log
+            restorePowerSettings
+            Exit 1
+        }
+    }
+    powercfg /setactive SCHEME_CURRENT 2>&1 | Out-Null
+    logPowerSettings "power_policy=$policy applied"
+    $notApplied = @($changes | Where-Object { (getPowerAcIndex $_.Scheme $_.Alias) -ne $_.Value })
+    if ($notApplied.Count -gt 0) {
+        " ERROR - Processor power settings not in effect: $(($notApplied | ForEach-Object { "$($_.Scheme) $($_.Alias)" }) -join ', ')" | log
+        restorePowerSettings
+        Exit 1
+    }
+}
+
 "-- net_aspire run started" | log
 Write-RunPhaseMarker "phase.run_prep.start"
 
-# Remove exclusions left by an interrupted earlier run (no-op when none were recorded).
+# Remove exclusions and power settings left by an interrupted earlier run (no-op when none were recorded).
 removeDefenderExclusions
+restorePowerSettings
 
 $aspireDir = & "$PSScriptRoot\net_aspire_workload.ps1" -WorkloadDrive $WorkloadDrive -ErrorAction Stop
 
@@ -245,6 +336,22 @@ if ($defenderExclusion) {
 }
 
 # ============================================================================
+# Optional: build environment and build server restart (experiment)
+# ============================================================================
+if ($buildEnv) {
+    foreach ($pair in $buildEnv -split ',') {
+        $name, $value = $pair -split '=', 2
+        Set-Item -Path "Env:$name" -Value $value
+        "-- Build environment: $name=$value" | log
+    }
+}
+if ($shutdownBuildServers) {
+    # MSBuild nodes and VBCSCompiler outlive a build; restart them so they start with this run's environment.
+    "-- Shutting down MSBuild nodes and compiler servers" | log
+    dotnet build-server shutdown 2>&1 | ForEach-Object { "   $_" | log }
+}
+
+# ============================================================================
 # Clean phase (not timed)
 # ============================================================================
 "-- net_aspire clean started" | log
@@ -280,6 +387,12 @@ if ($binlog) {
     "-- Binary logging enabled (adds build overhead): $binlogFile" | log
 }
 
+if ($powerPolicy) {
+    applyPowerPolicy -policy $powerPolicy
+} else {
+    logPowerSettings "default"
+}
+
 "-- Build command: dotnet $($buildArgs -join ' ')" | log
 "-- net_aspire build started" | log
 Write-RunPhaseMarker "phase.run_prep.end"
@@ -290,6 +403,7 @@ $buildDuration = Measure-Command {
 }
 check($lastexitcode)
 removeDefenderExclusions
+restorePowerSettings
 
 $buildTime = [math]::Round($buildDuration.TotalSeconds, 2)
 "-- net_aspire build completed in ${buildTime}s" | log

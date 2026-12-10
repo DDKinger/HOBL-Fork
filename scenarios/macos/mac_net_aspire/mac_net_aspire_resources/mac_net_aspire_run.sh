@@ -8,10 +8,14 @@ LOG_FILE="$LOG_DIR/mac_net_aspire_run.log"
 
 BINLOG_ENABLED=0
 MAX_CPU_COUNT=0
+BUILD_ENV=""
+SHUTDOWN_BUILD_SERVERS=0
 while [ $# -gt 0 ]; do
     case "$1" in
         --binlog) BINLOG_ENABLED=1 ;;
         --max-cpu-count) MAX_CPU_COUNT="$2"; shift ;;
+        --build-env) BUILD_ENV="$2"; shift ;;
+        --shutdown-build-servers) SHUTDOWN_BUILD_SERVERS=1 ;;
     esac
     shift
 done
@@ -139,6 +143,23 @@ log "✓ dotnet.sh found"
 # Increase Playwright browser download timeout (default is too short for slow CDN)
 export PLAYWRIGHT_DOWNLOAD_CONNECTION_TIMEOUT=300000
 log "-- Set PLAYWRIGHT_DOWNLOAD_CONNECTION_TIMEOUT=300000 (5 minutes)"
+
+# ============================================================================
+# Optional: build environment and build server restart (experiment)
+# ============================================================================
+if [ -n "$BUILD_ENV" ]; then
+    OLD_IFS="$IFS"; IFS=','
+    for pair in $BUILD_ENV; do
+        export "$pair"
+        log "-- Build environment: $pair"
+    done
+    IFS="$OLD_IFS"
+fi
+if [ "$SHUTDOWN_BUILD_SERVERS" -eq 1 ]; then
+    # MSBuild nodes and VBCSCompiler outlive a build; restart them so they start with this run's environment.
+    log "-- Shutting down MSBuild nodes and compiler servers"
+    ./dotnet.sh build-server shutdown >> "$LOG_FILE" 2>&1
+fi
 
 # ============================================================================
 # Clean phase (not timed)

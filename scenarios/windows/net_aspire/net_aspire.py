@@ -27,6 +27,8 @@ class NetAspire(core.app_scenario.Scenario):
     Params.setDefault(module, 'defender_exclusion', '0', desc="Experiment: temporarily exclude the Aspire checkout, NuGet cache and dotnet install from Microsoft Defender during each run (requires admin; removed afterwards).", valOptions=['0', '1'])
     Params.setDefault(module, 'skip_playwright_browser_install', '0', desc="Skip Playwright browser installation during the timed build, matching microsoft/aspire#22815 (0 = install, the Aspire v17.0.0 local Windows default).", valOptions=['0', '1'])
     Params.setDefault(module, 'max_cpu_count', '0', desc="Experiment: limit MSBuild worker nodes for the timed build (-maxcpucount:N). 0 = MSBuild default (one node per logical CPU).")
+    Params.setDefault(module, 'build_env', '', desc="Experiment: comma-separated NAME=VALUE environment variables for clean/restore/build, e.g. DOTNET_ThreadPool_UnfairSemaphoreSpinLimit=0. Build servers are restarted before the first loop so they pick the values up.")
+    Params.setDefault(module, 'power_policy', '', desc="Experiment: processor power policy for the timed build, restored afterwards. perf = EPP 0, min processor state 100%, no core parking; pcore = perf + schedule threads on performance cores only.", valOptions=['', 'perf', 'pcore'])
 
 
     def setUp(self):
@@ -39,6 +41,12 @@ class NetAspire(core.app_scenario.Scenario):
         self.max_cpu_count = int(Params.get(self.module, 'max_cpu_count'))
         if self.max_cpu_count < 0:
             raise ValueError(f"{self.module}:max_cpu_count must be 0 (MSBuild default) or a positive node count, got {self.max_cpu_count}.")
+        self.build_env = Params.get(self.module, 'build_env').strip()
+        if self.build_env and not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*=[^,\s"]*(,[A-Za-z_][A-Za-z0-9_]*=[^,\s"]*)*', self.build_env):
+            raise ValueError(f"{self.module}:build_env must be comma-separated NAME=VALUE pairs without spaces, got {self.build_env!r}.")
+        self.power_policy = Params.get(self.module, 'power_policy').strip().lower()
+        if self.power_policy not in ('', 'perf', 'pcore'):
+            raise ValueError(f"{self.module}:power_policy must be empty, 'perf' or 'pcore', got {self.power_policy!r}.")
         drive = Params.get(self.module, 'workload_drive').strip()
         if drive:
             match = re.fullmatch(r'([A-Za-z]):?\\?', drive)
@@ -82,9 +90,15 @@ class NetAspire(core.app_scenario.Scenario):
             run_args += " -skipPlaywrightBrowserInstall"
         if self.max_cpu_count > 0:
             run_args += f" -maxCpuCount {self.max_cpu_count}"
+        if self.build_env:
+            run_args += f" -buildEnv {self.build_env}"
+        if self.power_policy:
+            run_args += f" -powerPolicy {self.power_policy}"
         for i in range(int(self.loops)):
             logging.info(f"Running loop {i + 1}")
-            self._call(["pwsh", f"{self.target}\\{self.module}_run.ps1 -startTime {start_time}{run_args}"])
+            # Restart MSBuild nodes and compiler servers before the first (warm-up) loop so they run with this study's settings.
+            first_loop_args = " -shutdownBuildServers" if i == 0 else ""
+            self._call(["pwsh", f"{self.target}\\{self.module}_run.ps1 -startTime {start_time}{run_args}{first_loop_args}"])
 
 
     def tearDown(self):
