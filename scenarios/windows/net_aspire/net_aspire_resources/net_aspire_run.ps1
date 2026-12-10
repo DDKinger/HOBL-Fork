@@ -12,7 +12,8 @@ param(
     [string]$buildEnv = "",
     [ValidateSet("", "perf", "pcore")]
     [string]$powerPolicy = "",
-    [switch]$shutdownBuildServers
+    [switch]$shutdownBuildServers,
+    [switch]$vbcsPatch
 )
 
 # Require PowerShell > 7
@@ -256,6 +257,63 @@ function applyPowerPolicy {
     }
 }
 
+# The SDK's VBCSCompiler.dll replaced by -vbcsPatch is backed up here, and "<target>`t<original sha256>" is recorded in
+# the state file so it can be restored by the next run without -vbcsPatch or by the teardown script.
+$vbcsStateFile = "$scriptDrive\hobl_bin\net_aspire_vbcs_patch.txt"
+$vbcsBackupFile = "$scriptDrive\hobl_bin\net_aspire_vbcs_original.dll"
+$vbcsPatchFile = "$PSScriptRoot\vbcs_patch\VBCSCompiler.dll"
+$vbcsPatchRoslynVersion = "5.12.0-1.26529.118+297acf930fb0f5c07fd4e51d78e521b4ad2e5d1f"
+
+function restoreVbcs {
+    if (-not (Test-Path $vbcsStateFile)) { return }
+    $target, $originalHash = (Get-Content $vbcsStateFile -Raw).Trim() -split "`t"
+    "-- Restoring the SDK's original VBCSCompiler.dll: $target" | log
+    dotnet build-server shutdown 2>&1 | Out-Null
+    try {
+        Copy-Item $vbcsBackupFile $target -Force -ErrorAction Stop
+    } catch {
+        " ERROR - Failed to restore $target : $($_.Exception.Message)" | log
+        return
+    }
+    if ((Get-FileHash $target -Algorithm SHA256).Hash -ne $originalHash) {
+        " ERROR - Restored VBCSCompiler.dll does not match the original hash: $target" | log
+        return
+    }
+    Remove-Item $vbcsStateFile, $vbcsBackupFile -Force
+}
+
+function applyVbcsPatch {
+    param([string]$roslynDir)
+    $target = Join-Path $roslynDir "VBCSCompiler.dll"
+    if (-not (Test-Path $vbcsPatchFile)) {
+        " ERROR - Patched VBCSCompiler.dll not found: $vbcsPatchFile" | log
+        Exit 1
+    }
+    if (-not (Test-Path $target)) {
+        " ERROR - VBCSCompiler.dll not found in the SDK: $target" | log
+        Exit 1
+    }
+    $patchHash = (Get-FileHash $vbcsPatchFile -Algorithm SHA256).Hash
+    if ((Get-FileHash $target -Algorithm SHA256).Hash -eq $patchHash) { return }
+    $version = [Diagnostics.FileVersionInfo]::GetVersionInfo($target).ProductVersion
+    if ($version -ne $vbcsPatchRoslynVersion) {
+        " ERROR - -vbcsPatch only matches Roslyn $vbcsPatchRoslynVersion (SDK 11.0.100); found $version at $target" | log
+        Exit 1
+    }
+    "-- Applying patched VBCSCompiler.dll to $target" | log
+    dotnet build-server shutdown 2>&1 | Out-Null
+    # Record before replacing so an interrupted run can still be restored.
+    Copy-Item $target $vbcsBackupFile -Force
+    Set-Content -Path $vbcsStateFile -Value "$target`t$((Get-FileHash $target -Algorithm SHA256).Hash)" -Encoding utf8 -NoNewline
+    try {
+        Copy-Item $vbcsPatchFile $target -Force -ErrorAction Stop
+    } catch {
+        " ERROR - Failed to apply patched VBCSCompiler.dll: $($_.Exception.Message)" | log
+        restoreVbcs
+        Exit 1
+    }
+}
+
 "-- net_aspire run started" | log
 Write-RunPhaseMarker "phase.run_prep.start"
 
@@ -308,6 +366,18 @@ if (-not $dotnetCmd) {
 "-- Active SDK version: $(dotnet --version 2>&1)" | log
 "-- All installed SDKs:" | log
 dotnet --list-sdks 2>&1 | ForEach-Object { "   $_" | log }
+
+# Optional: patched compiler server (experiment). Without -vbcsPatch, restore the original left by an earlier run.
+$roslynDir = Join-Path (Split-Path $dotnetCmd.Source -Parent) "sdk\$((dotnet --version 2>&1 | Out-String).Trim())\Roslyn\bincore"
+if ($vbcsPatch) {
+    applyVbcsPatch -roslynDir $roslynDir
+} else {
+    restoreVbcs
+}
+$vbcsDll = Join-Path $roslynDir "VBCSCompiler.dll"
+if (Test-Path $vbcsDll) {
+    "-- VBCSCompiler.dll: $([Diagnostics.FileVersionInfo]::GetVersionInfo($vbcsDll).ProductVersion) sha256=$((Get-FileHash $vbcsDll -Algorithm SHA256).Hash)" | log
+}
 
 # Increase Playwright browser download timeout (default is too short for slow CDN)
 $env:PLAYWRIGHT_DOWNLOAD_CONNECTION_TIMEOUT = "300000"

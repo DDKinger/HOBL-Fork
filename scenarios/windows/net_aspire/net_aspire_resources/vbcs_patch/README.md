@@ -1,0 +1,29 @@
+# Patched VBCSCompiler.dll (experiment only)
+
+Used by `net_aspire:vbcs_patch=1`. Rebuilt from the Roslyn sources of .NET SDK 11.0.100
+(Roslyn `5.12.0-1.26529.118`, dotnet/dotnet commit `297acf930fb0f5c07fd4e51d78e521b4ad2e5d1f`,
+`src/roslyn/src/Compilers/Server/VBCSCompiler` + `src/roslyn/src/Compilers/Shared`), compiled against the SDK's own
+`Microsoft.CodeAnalysis*.dll`, public-signed with the original public key and carrying the same `CommitHashAttribute`,
+so the SDK's Csc task accepts it as its compiler server.
+
+Single change, in `BuildRequest.ReadAsync` (`src/Compilers/Shared/BuildProtocol.cs`): read the whole request into
+memory before parsing it, as `BuildResponse.ReadAsync` already does. The original parses with a `BinaryReader` directly
+on the server's asynchronous named pipe. On Windows every synchronous read on an asynchronous pipe is
+`ReadAsync(...).GetAwaiter().GetResult()`, whose completion needs a free thread pool thread, and `BinaryReader` reads
+each string length byte by byte, so one request costs hundreds of sync-over-async reads and stalls when the thread pool
+is busy with concurrent compilations. On Unix the pipe is a socket and synchronous reads do not use the thread pool.
+
+The file is IL only (no ReadyToRun), so the first build after it is swapped in JITs the server. Only valid for SDK
+11.0.100; the run script refuses to apply it to any other Roslyn build.
+
+```diff
+-            // Parse the request into the Request data structure.
+-            using var reader = new BinaryReader(inStream, Encoding.Unicode, leaveOpen: true);
++            var requestBuffer = new byte[length];
++            await ReadAllAsync(inStream, requestBuffer, length, cancellationToken).ConfigureAwait(false);
++
++            // Parse the request into the Request data structure.
++            using var reader = new BinaryReader(new MemoryStream(requestBuffer), Encoding.Unicode);
+```
+
+SHA256: `FDC7F316FA9FA23A7189E6B7CE78BDD308C268D89512E9EDB265474C179C8E24`

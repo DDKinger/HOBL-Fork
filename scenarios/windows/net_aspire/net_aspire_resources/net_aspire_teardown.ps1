@@ -81,6 +81,25 @@ if (Test-Path $powerStateFile) {
     if (-not $failed) { Remove-Item $powerStateFile -Force }
 }
 
+# Safety net: restore the SDK's VBCSCompiler.dll replaced by a net_aspire_run.ps1 -vbcsPatch run.
+$vbcsStateFile = "$scriptDrive\hobl_bin\net_aspire_vbcs_patch.txt"
+$vbcsBackupFile = "$scriptDrive\hobl_bin\net_aspire_vbcs_original.dll"
+if (Test-Path $vbcsStateFile) {
+    $target, $originalHash = (Get-Content $vbcsStateFile -Raw).Trim() -split "`t"
+    "-- Restoring the SDK's original VBCSCompiler.dll: $target" | log
+    dotnet build-server shutdown 2>&1 | Out-Null
+    try {
+        Copy-Item $vbcsBackupFile $target -Force -ErrorAction Stop
+        if ((Get-FileHash $target -Algorithm SHA256).Hash -eq $originalHash) {
+            Remove-Item $vbcsStateFile, $vbcsBackupFile -Force
+        } else {
+            " ERROR - Restored VBCSCompiler.dll does not match the original hash: $target" | log
+        }
+    } catch {
+        " ERROR - Failed to restore $target : $($_.Exception.Message)" | log
+    }
+}
+
 $aspireDir = & "$PSScriptRoot\net_aspire_workload.ps1" -WorkloadDrive $WorkloadDrive -ErrorAction Stop
 if (Test-Path $aspireDir) {
     "-- Cleaning Aspire build artifacts" | log
