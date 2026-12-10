@@ -25,6 +25,7 @@ class NetAspire(core.app_scenario.Scenario):
     Params.setDefault(module, 'workload_drive', '', desc="Optional DUT drive for the Aspire checkout, .NET, NuGet caches and TEMP (e.g. E:). Default: the HOBL script drive.")
     Params.setDefault(module, 'binlog', '0', desc="Collect an MSBuild binary log for each build (adds overhead).", valOptions=['0', '1'])
     Params.setDefault(module, 'defender_exclusion', '0', desc="Experiment: temporarily exclude the Aspire checkout, NuGet cache and dotnet install from Microsoft Defender during each run (requires admin; removed afterwards).", valOptions=['0', '1'])
+    Params.setDefault(module, 'skip_playwright_browser_install', '0', desc="Skip Playwright browser installation during the timed build, matching microsoft/aspire#22815 (0 = install, the Aspire v17.0.0 local Windows default).", valOptions=['0', '1'])
 
 
     def setUp(self):
@@ -33,6 +34,7 @@ class NetAspire(core.app_scenario.Scenario):
         self.loops = Params.get(self.module, 'loops')
         self.binlog = Params.get(self.module, 'binlog') == '1'
         self.defender_exclusion = Params.get(self.module, 'defender_exclusion') == '1'
+        self.skip_playwright_browser_install = Params.get(self.module, 'skip_playwright_browser_install') == '1'
         drive = Params.get(self.module, 'workload_drive').strip()
         if drive:
             match = re.fullmatch(r'([A-Za-z]):?\\?', drive)
@@ -72,6 +74,8 @@ class NetAspire(core.app_scenario.Scenario):
         run_args = self.drive_arg + (" -binlog" if self.binlog else "")
         if self.defender_exclusion:
             run_args += " -defenderExclusion"
+        if self.skip_playwright_browser_install:
+            run_args += " -skipPlaywrightBrowserInstall"
         for i in range(int(self.loops)):
             logging.info(f"Running loop {i + 1}")
             self._call(["pwsh", f"{self.target}\\{self.module}_run.ps1 -startTime {start_time}{run_args}"])

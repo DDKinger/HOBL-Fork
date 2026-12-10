@@ -6,7 +6,8 @@ param(
     [string]$startTime = (Get-Date).ToString("o"),
     [string]$WorkloadDrive = "",
     [switch]$binlog,
-    [switch]$defenderExclusion
+    [switch]$defenderExclusion,
+    [switch]$skipPlaywrightBrowserInstall
 )
 
 # Require PowerShell > 7
@@ -266,6 +267,12 @@ check($lastexitcode)
 # Build phase (timed)
 # ============================================================================
 $buildArgs = @("build", "Aspire.slnx", "--no-restore")
+if ($skipPlaywrightBrowserInstall) {
+    # Aspire v17.0.0 installs Playwright browsers after building its Playwright test projects on
+    # local Windows builds; microsoft/aspire#22815 (after v17.0.0) made this opt-in.
+    $buildArgs += "-p:InstallBrowsersForPlaywright=false"
+    "-- Playwright browser install skipped (matches microsoft/aspire#22815)" | log
+}
 if ($binlog) {
     $binlogFile = Join-Path "$scriptDrive\hobl_data" "net_aspire_build_$(Get-Date -Format 'yyyyMMdd_HHmmss_fffffff').binlog"
     $buildArgs += "-bl:$binlogFile"

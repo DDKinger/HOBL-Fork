@@ -46,3 +46,6 @@ dotnet build Aspire.slnx --no-restore
   the NuGet global-packages folder and the dotnet install from Microsoft Defender in each
   run, and removes them right after the timed build (teardown removes any left by an
   interrupted run). Requires an elevated session; paths already excluded are left unchanged.
+- `net_aspire:skip_playwright_browser_install=1` adds `-p:InstallBrowsersForPlaywright=false` to
+  the timed build, matching microsoft/aspire#22815. The default `0` keeps the Aspire v17.0.0
+  local Windows behavior, which runs the Playwright browser installer after build. No re-prep needed.
