@@ -10,12 +10,14 @@ BINLOG_ENABLED=0
 MAX_CPU_COUNT=0
 BUILD_ENV=""
 SHUTDOWN_BUILD_SERVERS=0
+VBCS_SHARDS=0
 while [ $# -gt 0 ]; do
     case "$1" in
         --binlog) BINLOG_ENABLED=1 ;;
         --max-cpu-count) MAX_CPU_COUNT="$2"; shift ;;
         --build-env) BUILD_ENV="$2"; shift ;;
         --shutdown-build-servers) SHUTDOWN_BUILD_SERVERS=1 ;;
+        --vbcs-shards) VBCS_SHARDS="$2"; shift ;;
     esac
     shift
 done
@@ -155,10 +157,29 @@ if [ -n "$BUILD_ENV" ]; then
     done
     IFS="$OLD_IFS"
 fi
+if [ "$VBCS_SHARDS" -gt 1 ]; then
+    SHARD_TARGETS="$(cd "$(dirname "$0")" && pwd)/vbcs_shards.targets"
+    if [ ! -f "$SHARD_TARGETS" ]; then
+        log " ERROR - Compiler server shard targets not found: $SHARD_TARGETS"
+        exit 1
+    fi
+    # vbcs_shards.targets sets SharedCompilationId (the compiler server pipe name) from a stable hash of the
+    # project name, so compilations are spread over this many VBCSCompiler processes.
+    export CustomAfterMicrosoftCommonTargets="$SHARD_TARGETS"
+    export NET_ASPIRE_VBCS_SHARDS="$VBCS_SHARDS"
+    log "-- Compiler server shards: $VBCS_SHARDS (CustomAfterMicrosoftCommonTargets=$SHARD_TARGETS)"
+fi
 if [ "$SHUTDOWN_BUILD_SERVERS" -eq 1 ]; then
     # MSBuild nodes and VBCSCompiler outlive a build; restart them so they start with this run's environment.
     log "-- Shutting down MSBuild nodes and compiler servers"
     ./dotnet.sh build-server shutdown >> "$LOG_FILE" 2>&1
+    # build-server shutdown only reaches the compiler server on the default pipe name; stop servers left by
+    # --vbcs-shards runs, which use their own pipe names.
+    if pgrep -f 'VBCSCompiler.dll' > /dev/null 2>&1; then
+        log "   Stopping $(pgrep -f 'VBCSCompiler.dll' | wc -l | tr -d ' ') remaining VBCSCompiler process(es)"
+        pkill -f 'VBCSCompiler.dll'
+        sleep 1
+    fi
 fi
 
 # ============================================================================
@@ -205,6 +226,7 @@ check_status "Building .NET Aspire"
 parse_time_output "$LOG_DIR/mac_net_aspire_build_time.log" "build"
 
 log "-- net_aspire build ended"
+log "-- VBCSCompiler processes after build: $(pgrep -f 'VBCSCompiler.dll' | wc -l | tr -d ' ')"
 
 # ============================================================================
 # Calculate scenario_runtime and save metrics
