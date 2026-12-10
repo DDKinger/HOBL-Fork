@@ -26,6 +26,7 @@ class NetAspire(core.app_scenario.Scenario):
     Params.setDefault(module, 'binlog', '0', desc="Collect an MSBuild binary log for each build (adds overhead).", valOptions=['0', '1'])
     Params.setDefault(module, 'defender_exclusion', '0', desc="Experiment: temporarily exclude the Aspire checkout, NuGet cache and dotnet install from Microsoft Defender during each run (requires admin; removed afterwards).", valOptions=['0', '1'])
     Params.setDefault(module, 'skip_playwright_browser_install', '0', desc="Skip Playwright browser installation during the timed build, matching microsoft/aspire#22815 (0 = install, the Aspire v17.0.0 local Windows default).", valOptions=['0', '1'])
+    Params.setDefault(module, 'max_cpu_count', '0', desc="Experiment: limit MSBuild worker nodes for the timed build (-maxcpucount:N). 0 = MSBuild default (one node per logical CPU).")
 
 
     def setUp(self):
@@ -35,6 +36,9 @@ class NetAspire(core.app_scenario.Scenario):
         self.binlog = Params.get(self.module, 'binlog') == '1'
         self.defender_exclusion = Params.get(self.module, 'defender_exclusion') == '1'
         self.skip_playwright_browser_install = Params.get(self.module, 'skip_playwright_browser_install') == '1'
+        self.max_cpu_count = int(Params.get(self.module, 'max_cpu_count'))
+        if self.max_cpu_count < 0:
+            raise ValueError(f"{self.module}:max_cpu_count must be 0 (MSBuild default) or a positive node count, got {self.max_cpu_count}.")
         drive = Params.get(self.module, 'workload_drive').strip()
         if drive:
             match = re.fullmatch(r'([A-Za-z]):?\\?', drive)
@@ -76,6 +80,8 @@ class NetAspire(core.app_scenario.Scenario):
             run_args += " -defenderExclusion"
         if self.skip_playwright_browser_install:
             run_args += " -skipPlaywrightBrowserInstall"
+        if self.max_cpu_count > 0:
+            run_args += f" -maxCpuCount {self.max_cpu_count}"
         for i in range(int(self.loops)):
             logging.info(f"Running loop {i + 1}")
             self._call(["pwsh", f"{self.target}\\{self.module}_run.ps1 -startTime {start_time}{run_args}"])

@@ -7,9 +7,14 @@ METRICS_FILE="$LOG_DIR/mac_net_aspire_results.csv"
 LOG_FILE="$LOG_DIR/mac_net_aspire_run.log"
 
 BINLOG_ENABLED=0
-if [ "$1" = "--binlog" ]; then
-    BINLOG_ENABLED=1
-fi
+MAX_CPU_COUNT=0
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --binlog) BINLOG_ENABLED=1 ;;
+        --max-cpu-count) MAX_CPU_COUNT="$2"; shift ;;
+    esac
+    shift
+done
 
 # Create log directory if it doesn't exist
 if [ ! -d "$LOG_DIR" ]; then
@@ -155,6 +160,10 @@ log "-- net_aspire restore ended"
 # Build phase (timed)
 # ============================================================================
 set -- build Aspire.slnx --no-restore
+if [ "$MAX_CPU_COUNT" -gt 0 ]; then
+    set -- "$@" "-maxcpucount:$MAX_CPU_COUNT"
+    log "-- MSBuild worker nodes limited to $MAX_CPU_COUNT"
+fi
 if [ "$BINLOG_ENABLED" -eq 1 ]; then
     BINLOG_FILE="$LOG_DIR/mac_net_aspire_build_$(date +%Y%m%d_%H%M%S)_$$.binlog"
     set -- "$@" "/bl:$BINLOG_FILE"

@@ -7,7 +7,8 @@ param(
     [string]$WorkloadDrive = "",
     [switch]$binlog,
     [switch]$defenderExclusion,
-    [switch]$skipPlaywrightBrowserInstall
+    [switch]$skipPlaywrightBrowserInstall,
+    [int]$maxCpuCount = 0
 )
 
 # Require PowerShell > 7
@@ -268,6 +269,10 @@ if ($skipPlaywrightBrowserInstall) {
     # local Windows builds; microsoft/aspire#22815 (after v17.0.0) made this opt-in.
     $buildArgs += "-p:InstallBrowsersForPlaywright=false"
     "-- Playwright browser install skipped (matches microsoft/aspire#22815)" | log
+}
+if ($maxCpuCount -gt 0) {
+    $buildArgs += "-maxcpucount:$maxCpuCount"
+    "-- MSBuild worker nodes limited to $maxCpuCount" | log
 }
 if ($binlog) {
     $binlogFile = Join-Path "$scriptDrive\hobl_data" "net_aspire_build_$(Get-Date -Format 'yyyyMMdd_HHmmss_fffffff').binlog"

@@ -21,6 +21,7 @@ class MacNetAspire(core.app_scenario.Scenario):
     # Set default parameters
     Params.setDefault(module, 'loops', '4')
     Params.setDefault(module, 'binlog', '0', desc="Collect an MSBuild binary log for each build (adds overhead).", valOptions=['0', '1'])
+    Params.setDefault(module, 'max_cpu_count', '0', desc="Experiment: limit MSBuild worker nodes for the timed build (-maxcpucount:N). 0 = MSBuild default (one node per logical CPU).")
 
 
     def setUp(self):
@@ -28,6 +29,9 @@ class MacNetAspire(core.app_scenario.Scenario):
         self.platform = Params.get('global', 'platform')
         self.loops = Params.get(self.module, 'loops')
         self.binlog = Params.get(self.module, 'binlog') == '1'
+        self.max_cpu_count = int(Params.get(self.module, 'max_cpu_count'))
+        if self.max_cpu_count < 0:
+            raise ValueError(f"{self.module}:max_cpu_count must be 0 (MSBuild default) or a positive node count, got {self.max_cpu_count}.")
 
         self.target = f"{self.dut_exec_path}/{self.resources}"
 
@@ -64,6 +68,8 @@ class MacNetAspire(core.app_scenario.Scenario):
 
     def runTest(self):
         run_args = " --binlog" if self.binlog else ""
+        if self.max_cpu_count > 0:
+            run_args += f" --max-cpu-count {self.max_cpu_count}"
         for i in range(int(self.loops)):
             logging.info(f"Running loop {i + 1}")
             self._call(["zsh", f"{self.target}/{self.module}_run.sh{run_args}"])

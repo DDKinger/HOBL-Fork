@@ -48,3 +48,6 @@ dotnet build Aspire.slnx --no-restore
 - `net_aspire:skip_playwright_browser_install=1` adds `-p:InstallBrowsersForPlaywright=false` to
   the timed build, matching microsoft/aspire#22815. The default `0` keeps the Aspire v17.0.0
   local Windows behavior, which runs the Playwright browser installer after build. No re-prep needed.
+- Experiment: `net_aspire:max_cpu_count=N` (and `mac_net_aspire:max_cpu_count=N` on macOS) adds
+  `-maxcpucount:N` to the timed build to limit MSBuild worker nodes. The default `0` keeps the
+  MSBuild default of one node per logical CPU. No re-prep needed.
