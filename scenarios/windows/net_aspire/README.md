@@ -53,6 +53,15 @@ dotnet build Aspire.slnx --no-restore
   stable hash of the project name, so each shard runs its own VBCSCompiler process. The run log records how
   many VBCSCompiler processes exist after each build. Leftover shard servers are stopped whenever the build
   servers are restarted. No re-prep needed.
+- Experiment: `net_aspire:vbcs_patch=1|2` swaps in a patched SDK 11.0.100 compiler server whose
+  `BuildRequest.ReadAsync` reads the whole request before parsing it (see `net_aspire_resources\vbcs_patch\README.md`):
+  `1` reads into `new byte[length]`, `2` into a buffer rented from `ArrayPool<byte>.Shared`. Rows can switch between
+  the two variants directly; the SDK's original file is restored by the next run without the option and by teardown.
+- Experiment: `net_aspire:cpu_bench=1` (and `mac_net_aspire:cpu_bench=1` on macOS) runs
+  `net_aspire_resources\cpu_bench\CpuBench.dll` in each loop instead of clean/restore/build: the same IL on both
+  platforms, run by the SDK's own .NET runtime. Its integer, floating-point, allocation, dictionary and in-memory
+  Roslyn compilation kernels run on 1 thread, half and all logical CPUs, and print `CPUBENCH ...` lines to the run log
+  (source: DevHeavyOpt `tools/dut/cpu-bench`).
 - `net_aspire:skip_playwright_browser_install=1` adds `-p:InstallBrowsersForPlaywright=false` to
   the timed build, matching microsoft/aspire#22815. The default `0` keeps the Aspire v17.0.0
   local Windows behavior, which runs the Playwright browser installer after build. No re-prep needed.

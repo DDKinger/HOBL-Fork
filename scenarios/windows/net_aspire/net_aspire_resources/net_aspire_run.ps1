@@ -15,7 +15,10 @@ param(
     [ValidateSet("", "perf", "pcore")]
     [string]$powerPolicy = "",
     [switch]$shutdownBuildServers,
-    [switch]$vbcsPatch
+    [switch]$vbcsPatch,
+    [ValidateSet("buffered", "pooled")]
+    [string]$vbcsPatchVariant = "buffered",
+    [switch]$cpuBench
 )
 
 # Require PowerShell > 7
@@ -275,7 +278,8 @@ function applyPowerPolicy {
 # the state file so it can be restored by the next run without -vbcsPatch or by the teardown script.
 $vbcsStateFile = "$scriptDrive\hobl_bin\net_aspire_vbcs_patch.txt"
 $vbcsBackupFile = "$scriptDrive\hobl_bin\net_aspire_vbcs_original.dll"
-$vbcsPatchFile = "$PSScriptRoot\vbcs_patch\VBCSCompiler.dll"
+# buffered = the request is read into new byte[length]; pooled = the same with a buffer rented from ArrayPool<byte>.Shared.
+$vbcsPatchFile = "$PSScriptRoot\vbcs_patch\$(if ($vbcsPatchVariant -eq 'pooled') { 'VBCSCompiler.pooled.dll' } else { 'VBCSCompiler.dll' })"
 $vbcsPatchRoslynVersion = "5.12.0-1.26529.118+297acf930fb0f5c07fd4e51d78e521b4ad2e5d1f"
 
 function stopCompilerServers {
@@ -321,12 +325,30 @@ function applyVbcsPatch {
     }
     $patchHash = (Get-FileHash $vbcsPatchFile -Algorithm SHA256).Hash
     if ((Get-FileHash $target -Algorithm SHA256).Hash -eq $patchHash) { return }
+    if (Test-Path $vbcsStateFile) {
+        # Another patch variant is in place and the SDK's original is already backed up: only swap the variant.
+        $recordedTarget = ((Get-Content $vbcsStateFile -Raw).Trim() -split "`t")[0]
+        if ($recordedTarget -ne $target) {
+            " ERROR - A patched VBCSCompiler.dll is recorded for another SDK: $recordedTarget" | log
+            Exit 1
+        }
+        "-- Switching patched VBCSCompiler.dll to the $vbcsPatchVariant variant: $target" | log
+        stopCompilerServers
+        try {
+            Copy-Item $vbcsPatchFile $target -Force -ErrorAction Stop
+        } catch {
+            " ERROR - Failed to apply patched VBCSCompiler.dll: $($_.Exception.Message)" | log
+            restoreVbcs
+            Exit 1
+        }
+        return
+    }
     $version = [Diagnostics.FileVersionInfo]::GetVersionInfo($target).ProductVersion
     if ($version -ne $vbcsPatchRoslynVersion) {
         " ERROR - -vbcsPatch only matches Roslyn $vbcsPatchRoslynVersion (SDK 11.0.100); found $version at $target" | log
         Exit 1
     }
-    "-- Applying patched VBCSCompiler.dll to $target" | log
+    "-- Applying patched VBCSCompiler.dll ($vbcsPatchVariant) to $target" | log
     stopCompilerServers
     # Record before replacing so an interrupted run can still be restored.
     Copy-Item $target $vbcsBackupFile -Force
@@ -403,6 +425,29 @@ if ($vbcsPatch) {
 $vbcsDll = Join-Path $roslynDir "VBCSCompiler.dll"
 if (Test-Path $vbcsDll) {
     "-- VBCSCompiler.dll: $([Diagnostics.FileVersionInfo]::GetVersionInfo($vbcsDll).ProductVersion) sha256=$((Get-FileHash $vbcsDll -Algorithm SHA256).Hash)" | log
+}
+
+# ============================================================================
+# Optional: CPU benchmark instead of clean/restore/build (experiment)
+# ============================================================================
+if ($cpuBench) {
+    # Same IL and .NET runtime as on macOS; the roslyn kernel compiles in memory with this SDK's Roslyn.
+    $benchDll = "$PSScriptRoot\cpu_bench\CpuBench.dll"
+    if (-not (Test-Path $benchDll)) {
+        " ERROR - CPU benchmark not found: $benchDll" | log
+        Exit 1
+    }
+    "-- CPU benchmark: dotnet $benchDll --roslyn $roslynDir" | log
+    Write-RunPhaseMarker "phase.run_prep.end"
+    Write-RunPhaseMarker "phase.run_build.start"
+    dotnet $benchDll --roslyn $roslynDir --csv $metricsFile 2>&1 | ForEach-Object { "$_" | log }
+    $benchExit = $LASTEXITCODE
+    Write-RunPhaseMarker "phase.run_build.end"
+    if ($benchExit -ne 0) {
+        " ERROR - CPU benchmark failed with exit code $benchExit" | log
+        Exit 1
+    }
+    Exit 0
 }
 
 # Increase Playwright browser download timeout (default is too short for slow CDN)

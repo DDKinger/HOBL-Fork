@@ -1,6 +1,6 @@
 # Patched VBCSCompiler.dll (experiment only)
 
-Used by `net_aspire:vbcs_patch=1`. Rebuilt from the Roslyn sources of .NET SDK 11.0.100
+Used by `net_aspire:vbcs_patch=1` (`VBCSCompiler.dll`) and `net_aspire:vbcs_patch=2` (`VBCSCompiler.pooled.dll`). Rebuilt from the Roslyn sources of .NET SDK 11.0.100
 (Roslyn `5.12.0-1.26529.118`, dotnet/dotnet commit `297acf930fb0f5c07fd4e51d78e521b4ad2e5d1f`,
 `src/roslyn/src/Compilers/Server/VBCSCompiler` + `src/roslyn/src/Compilers/Shared`), compiled against the SDK's own
 `Microsoft.CodeAnalysis*.dll`, public-signed with the original public key and carrying the same `CommitHashAttribute`,
@@ -27,3 +27,9 @@ The file is IL only (no ReadyToRun), so the first build after it is swapped in J
 ```
 
 SHA256: `FDC7F316FA9FA23A7189E6B7CE78BDD308C268D89512E9EDB265474C179C8E24`
+
+`VBCSCompiler.pooled.dll` is the same change with the buffer rented from `ArrayPool<byte>.Shared` and returned after
+parsing, because about half of the requests of an Aspire build are larger than 85,000 bytes and `new byte[length]`
+puts them on the large object heap. Informational version `…-readrequestpooled`.
+
+SHA256: `15327AC0A5EE9A083216765EA3011AE61AE05D11B138B793A8DE0FA23D7F2348`

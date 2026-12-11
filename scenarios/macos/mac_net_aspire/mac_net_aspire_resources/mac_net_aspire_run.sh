@@ -11,6 +11,7 @@ MAX_CPU_COUNT=0
 BUILD_ENV=""
 SHUTDOWN_BUILD_SERVERS=0
 VBCS_SHARDS=0
+CPU_BENCH=0
 while [ $# -gt 0 ]; do
     case "$1" in
         --binlog) BINLOG_ENABLED=1 ;;
@@ -18,6 +19,7 @@ while [ $# -gt 0 ]; do
         --build-env) BUILD_ENV="$2"; shift ;;
         --shutdown-build-servers) SHUTDOWN_BUILD_SERVERS=1 ;;
         --vbcs-shards) VBCS_SHARDS="$2"; shift ;;
+        --cpu-bench) CPU_BENCH=1 ;;
     esac
     shift
 done
@@ -141,6 +143,30 @@ if [ ! -f "dotnet.sh" ]; then
     exit 1
 fi
 log "✓ dotnet.sh found"
+
+# ============================================================================
+# Optional: CPU benchmark instead of clean/restore/build (experiment)
+# ============================================================================
+if [ "$CPU_BENCH" -eq 1 ]; then
+    # Same IL and .NET runtime as on Windows; the roslyn kernel compiles in memory with the repo SDK's Roslyn.
+    BENCH_DLL="$(cd "$(dirname "$0")" && pwd)/cpu_bench/CpuBench.dll"
+    DOTNET_LOCAL="$BIN_DIR/.dotnet/dotnet"
+    if [ ! -f "$BENCH_DLL" ] || [ ! -x "$DOTNET_LOCAL" ]; then
+        log " ERROR - CPU benchmark or repo-local dotnet not found: $BENCH_DLL $DOTNET_LOCAL"
+        exit 1
+    fi
+    ROSLYN_DIR="$BIN_DIR/.dotnet/sdk/$("$DOTNET_LOCAL" --version)/Roslyn/bincore"
+    log "-- CPU benchmark: $DOTNET_LOCAL $BENCH_DLL --roslyn $ROSLYN_DIR"
+    BENCH_LOG="$LOG_DIR/mac_net_aspire_cpubench.log"
+    "$DOTNET_LOCAL" "$BENCH_DLL" --roslyn "$ROSLYN_DIR" --csv "$METRICS_FILE" > "$BENCH_LOG" 2>&1
+    BENCH_EXIT=$?
+    while IFS= read -r line; do log "$line"; done < "$BENCH_LOG"
+    if [ "$BENCH_EXIT" -ne 0 ]; then
+        log " ERROR - CPU benchmark failed with exit code $BENCH_EXIT"
+        exit 1
+    fi
+    exit 0
+fi
 
 # Increase Playwright browser download timeout (default is too short for slow CDN)
 export PLAYWRIGHT_DOWNLOAD_CONNECTION_TIMEOUT=300000
