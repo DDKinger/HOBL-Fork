@@ -1,6 +1,7 @@
 # Patched VBCSCompiler.dll (experiment only)
 
-Used by `net_aspire:vbcs_patch=1` (`VBCSCompiler.dll`) and `net_aspire:vbcs_patch=2` (`VBCSCompiler.pooled.dll`). Rebuilt from the Roslyn sources of .NET SDK 11.0.100
+Used by `net_aspire:vbcs_patch=1` (`VBCSCompiler.dll`), `net_aspire:vbcs_patch=2` (`VBCSCompiler.pooled.dll`) and the
+unpatched control `net_aspire:vbcs_patch=3` (`VBCSCompiler.rebuilt.dll`, see the end). Rebuilt from the Roslyn sources of .NET SDK 11.0.100
 (Roslyn `5.12.0-1.26529.118`, dotnet/dotnet commit `297acf930fb0f5c07fd4e51d78e521b4ad2e5d1f`,
 `src/roslyn/src/Compilers/Server/VBCSCompiler` + `src/roslyn/src/Compilers/Shared`), compiled against the SDK's own
 `Microsoft.CodeAnalysis*.dll`, public-signed with the original public key and carrying the same `CommitHashAttribute`,
@@ -33,3 +34,10 @@ parsing, because about half of the requests of an Aspire build are larger than 8
 puts them on the large object heap. Informational version `…-readrequestpooled`.
 
 SHA256: `15327AC0A5EE9A083216765EA3011AE61AE05D11B138B793A8DE0FA23D7F2348`
+
+`VBCSCompiler.rebuilt.dll` (`net_aspire:vbcs_patch=3`) is the control: the same sources, project and build **without**
+the change (informational version `…-rebuilt`). The SDK's own file is ReadyToRun and built by the official toolset, the
+patched files are IL only and built locally, so comparing original vs patched measures the fix plus the rebuild;
+rebuilt vs patched measures the fix alone, original vs rebuilt the rebuild alone.
+
+SHA256: `A4506E4CEB9C2D757309CEA94E8F6B3BFA7F25E16D854EEA9BB82C819FECD644`

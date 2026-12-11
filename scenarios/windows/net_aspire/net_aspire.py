@@ -28,11 +28,12 @@ class NetAspire(core.app_scenario.Scenario):
     Params.setDefault(module, 'skip_playwright_browser_install', '0', desc="Skip Playwright browser installation during the timed build, matching microsoft/aspire#22815 (0 = install, the Aspire v17.0.0 local Windows default).", valOptions=['0', '1'])
     Params.setDefault(module, 'max_cpu_count', '0', desc="Experiment: limit MSBuild worker nodes for the timed build (-maxcpucount:N). 0 = MSBuild default (one node per logical CPU).")
     Params.setDefault(module, 'build_env', '', desc="Experiment: comma-separated NAME=VALUE environment variables for clean/restore/build, e.g. DOTNET_ThreadPool_UnfairSemaphoreSpinLimit=0. Build servers are restarted before the first loop so they pick the values up.")
-    Params.setDefault(module, 'vbcs_patch', '0', desc="Experiment: swap in a patched SDK 11.0.100 compiler server (net_aspire_resources\\vbcs_patch) whose BuildRequest.ReadAsync reads the whole request before parsing: 1 = into new byte[length] (VBCSCompiler.dll), 2 = into a buffer rented from ArrayPool<byte>.Shared (VBCSCompiler.pooled.dll). The SDK's original file is restored by the next run without this option and by teardown.", valOptions=['0', '1', '2'])
+    Params.setDefault(module, 'vbcs_patch', '0', desc="Experiment: swap in a patched SDK 11.0.100 compiler server (net_aspire_resources\\vbcs_patch) whose BuildRequest.ReadAsync reads the whole request before parsing: 1 = into new byte[length] (VBCSCompiler.dll), 2 = into a buffer rented from ArrayPool<byte>.Shared (VBCSCompiler.pooled.dll), 3 = control: the same sources and build without the fix (VBCSCompiler.rebuilt.dll; separates the fix from the rebuild, which is IL-only while the SDK's original is ReadyToRun). The SDK's original file is restored by the next run without this option and by teardown.", valOptions=['0', '1', '2', '3'])
     Params.setDefault(module, 'cpu_bench', '0', desc="Experiment: run the CPU benchmark (net_aspire_resources\\cpu_bench, same IL as on macOS) in each loop instead of clean/restore/build.", valOptions=['0', '1'])
     Params.setDefault(module, 'vbcs_shards', '0', desc="Experiment: spread compilations over N compiler servers (VBCSCompiler processes) instead of one, by setting SharedCompilationId from a hash of the project name (net_aspire_resources\\vbcs_shards.targets). 0 or 1 = one shared server (default).")
     Params.setDefault(module, 'oss_bench', '', desc="Experiment: instead of Aspire, A/B-build these open-source repositories (comma-separated names from net_aspire_resources\\oss_bench\\repos.json, e.g. orleans,jellyfin) with the original and the patched (vbcs_patch\\VBCSCompiler.pooled.dll) compiler server, swapped in a private copy of the active .NET SDK in blocks orig,patched,patched,orig. The system install is not modified. Runs once per row (loops is ignored).")
     Params.setDefault(module, 'oss_bench_per_block', '2', desc="Measured builds per block for oss_bench (each block starts with a fresh compiler server and one warm-up build).")
+    Params.setDefault(module, 'oss_bench_variants', 'orig:pooled', desc="Compiler servers compared by oss_bench as A:B, from orig (the SDK's own), buffered, pooled, rebuilt (vbcs_patch variants; rebuilt = unpatched control). B cannot be orig.")
     Params.setDefault(module, 'power_policy', '', desc="Experiment: processor power policy for the timed build, restored afterwards. perf = EPP 0, min processor state 100%, no core parking; pcore = perf + schedule threads on performance cores only.", valOptions=['', 'perf', 'pcore'])
 
 
@@ -52,8 +53,8 @@ class NetAspire(core.app_scenario.Scenario):
         if self.build_env and not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*=[^,\s"]*(,[A-Za-z_][A-Za-z0-9_]*=[^,\s"]*)*', self.build_env):
             raise ValueError(f"{self.module}:build_env must be comma-separated NAME=VALUE pairs without spaces, got {self.build_env!r}.")
         self.vbcs_patch = Params.get(self.module, 'vbcs_patch').strip()
-        if self.vbcs_patch not in ('0', '1', '2'):
-            raise ValueError(f"{self.module}:vbcs_patch must be 0, 1 or 2, got {self.vbcs_patch!r}.")
+        if self.vbcs_patch not in ('0', '1', '2', '3'):
+            raise ValueError(f"{self.module}:vbcs_patch must be 0, 1, 2 or 3, got {self.vbcs_patch!r}.")
         self.cpu_bench = Params.get(self.module, 'cpu_bench') == '1'
         self.vbcs_shards = int(Params.get(self.module, 'vbcs_shards'))
         if not 0 <= self.vbcs_shards <= 64:
@@ -64,6 +65,10 @@ class NetAspire(core.app_scenario.Scenario):
         self.oss_bench_per_block = int(Params.get(self.module, 'oss_bench_per_block'))
         if not 1 <= self.oss_bench_per_block <= 20:
             raise ValueError(f"{self.module}:oss_bench_per_block must be between 1 and 20, got {self.oss_bench_per_block}.")
+        self.oss_bench_variants = Params.get(self.module, 'oss_bench_variants').strip()
+        m = re.fullmatch(r'(orig|buffered|pooled|rebuilt):(buffered|pooled|rebuilt)', self.oss_bench_variants)
+        if not m or m[1] == m[2]:
+            raise ValueError(f"{self.module}:oss_bench_variants must be A:B with A in orig|buffered|pooled|rebuilt, B in buffered|pooled|rebuilt and A != B, got {self.oss_bench_variants!r}.")
         self.power_policy = Params.get(self.module, 'power_policy').strip().lower()
         if self.power_policy not in ('', 'perf', 'pcore'):
             raise ValueError(f"{self.module}:power_policy must be empty, 'perf' or 'pcore', got {self.power_policy!r}.")
@@ -120,14 +125,16 @@ class NetAspire(core.app_scenario.Scenario):
             run_args += " -vbcsPatch"
         if self.vbcs_patch == '2':
             run_args += " -vbcsPatchVariant pooled"
+        if self.vbcs_patch == '3':
+            run_args += " -vbcsPatchVariant rebuilt"
         if self.cpu_bench:
             run_args += " -cpuBench"
         if self.vbcs_shards > 1:
             run_args += f" -vbcsShards {self.vbcs_shards}"
         if self.oss_bench:
             # One call does all repositories and blocks; it can take hours, so lift _call's 30-minute default.
-            logging.info(f"Running OSS bench: {self.oss_bench} ({self.oss_bench_per_block} builds per block)")
-            self._call(["pwsh", f"{self.target}\\{self.module}_run.ps1 -startTime {start_time}{run_args} -ossBench {self.oss_bench} -ossBenchPerBlock {self.oss_bench_per_block}"], timeout=14400)
+            logging.info(f"Running OSS bench: {self.oss_bench} ({self.oss_bench_variants}, {self.oss_bench_per_block} builds per block)")
+            self._call(["pwsh", f"{self.target}\\{self.module}_run.ps1 -startTime {start_time}{run_args} -ossBench {self.oss_bench} -ossBenchPerBlock {self.oss_bench_per_block} -ossBenchVariants {self.oss_bench_variants}"], timeout=14400)
             return
         for i in range(int(self.loops)):
             logging.info(f"Running loop {i + 1}")

@@ -33,10 +33,17 @@ param(
     [string]$SdkVersion,
     [string]$PatchedDll = "$PSScriptRoot\..\analysis\roslyn\vbcs-patch\bin\Release\net10.0\VBCSCompiler.dll",
     [string]$PatchedName = 'pooled',
+    # The A side; default = the SDK's shipped VBCSCompiler.dll. E.g. an unpatched rebuild (vbcs-patch\bin\rebuilt) to
+    # separate the source change from the rebuild itself (IL-only instead of ReadyToRun, different compiler).
+    [string]$BaseDll,
+    [string]$BaseName = 'orig',
     [string[]]$Repos,
-    # Block order; 'patched' stands for -PatchedName. ABBA cancels linear drift.
+    # Block order; 'orig' (or 'base') stands for -BaseName, 'patched' for -PatchedName. ABBA cancels linear drift.
     [string[]]$Blocks = @('orig', 'patched', 'patched', 'orig'),
     [int]$PerBlock = 2,
+    # Untimed builds with the first block's variant before block 0. One warm-up per block is not enough at the start
+    # of a repo (file cache, MSBuild node JIT), which otherwise inflates the first block and biases ABBA towards B.
+    [int]$BurnIn = 1,
     # Networks that block api.nuget.org: nuget.org URLs in the clones' nuget.config files are replaced by this mirror
     # (source keys are kept, so packageSourceMapping still applies). 'auto' = only if api.nuget.org is unreachable.
     [string]$NuGetMirror,
@@ -68,18 +75,21 @@ function Get-Stats([double[]]$x) {
 function Show-Summary {
     if (-not (Test-Path $resultsFile)) { Log "No results in $resultsFile"; return }
     $rows = @(Get-Content $resultsFile | ForEach-Object { $_ | ConvertFrom-Json })
-    Log "Summary of $resultsFile (measured builds only; warm-ups dropped)"
+    $metaFile = Join-Path $resultsDir "$RunId.meta.json"
+    $base = 'orig'
+    if (Test-Path $metaFile) { $mb = (Get-Content $metaFile -Raw | ConvertFrom-Json).baseName; if ($mb) { $base = $mb } }
+    Log "Summary of $resultsFile (measured builds only; warm-ups dropped; A = $base)"
     foreach ($g in ($rows | Group-Object repo)) {
         $m = @($g.Group | Where-Object { $_.kind -eq 'measure' })
         $bad = @($m | Where-Object { $_.exit -ne 0 })
-        $a = @($m | Where-Object { $_.variant -eq 'orig' -and $_.exit -eq 0 })
-        $b = @($m | Where-Object { $_.variant -ne 'orig' -and $_.exit -eq 0 })
-        if (-not $a -or -not $b) { Log ('{0,-16} incomplete ({1} orig, {2} patched, {3} failed)' -f $g.Name, $a.Count, $b.Count, $bad.Count); continue }
+        $a = @($m | Where-Object { $_.variant -eq $base -and $_.exit -eq 0 })
+        $b = @($m | Where-Object { $_.variant -ne $base -and $_.exit -eq 0 })
+        if (-not $a -or -not $b) { Log ('{0,-16} incomplete ({1} {2}, {3} other, {4} failed)' -f $g.Name, $a.Count, $base, $b.Count, $bad.Count); continue }
         $sa = Get-Stats ([double[]]$a.secs); $sb = Get-Stats ([double[]]$b.secs)
         $blocks = ($m | Where-Object { $_.exit -eq 0 } | Group-Object block | Sort-Object { [int]$_.Name } | ForEach-Object {
-                '{0}:{1:N1}' -f $(if ($_.Group[0].variant -eq 'orig') { 'O' } else { 'P' }), ($_.Group | Measure-Object secs -Average).Average }) -join ' '
-        Log ('{0,-16} orig {1,7:N2}s (sd {2:N2}, n {3})  {4} {5,7:N2}s (sd {6:N2}, n {7})  delta {8,6:N2}s ({9,5:N1}%)  blocks [{10}]{11}' -f $g.Name,
-            $sa.Mean, $sa.Sd, $sa.N, $b[0].variant, $sb.Mean, $sb.Sd, $sb.N, ($sb.Mean - $sa.Mean), (($sb.Mean - $sa.Mean) / $sa.Mean * 100), $blocks,
+                '{0}:{1:N1}' -f $_.Group[0].variant.Substring(0, 1).ToUpper(), ($_.Group | Measure-Object secs -Average).Average }) -join ' '
+        Log ('{0,-16} {1} {2,7:N2}s (sd {3:N2}, n {4})  {5} {6,7:N2}s (sd {7:N2}, n {8})  delta {9,6:N2}s ({10,5:N1}%)  blocks [{11}]{12}' -f $g.Name,
+            $base, $sa.Mean, $sa.Sd, $sa.N, $b[0].variant, $sb.Mean, $sb.Sd, $sb.N, ($sb.Mean - $sa.Mean), (($sb.Mean - $sa.Mean) / $sa.Mean * 100), $blocks,
             $(if ($bad) { "  ($($bad.Count) failed builds excluded)" } else { '' }))
     }
 }
@@ -112,14 +122,16 @@ $sdkVer = $sdkVer[0].Name
 $vbcsDll = "$sdkRoot\sdk\$sdkVer\Roslyn\bincore\VBCSCompiler.dll"
 New-Item -ItemType Directory -Force $variantDir | Out-Null
 $sourceDll = "$SdkSource\sdk\$sdkVer\Roslyn\bincore\VBCSCompiler.dll"
-Copy-Item $sourceDll "$variantDir\orig.dll" -Force
+if ($BaseName -eq $PatchedName) { throw '-BaseName and -PatchedName must differ' }
+Copy-Item $sourceDll "$variantDir\shipped.dll" -Force
+Copy-Item $(if ($BaseDll) { (Resolve-Path $BaseDll).Path } else { $sourceDll }) "$variantDir\$BaseName.dll" -Force
 Copy-Item (Resolve-Path $PatchedDll).Path "$variantDir\$PatchedName.dll" -Force
 $variants = [ordered]@{}
-foreach ($n in 'orig', $PatchedName) {
+foreach ($n in $BaseName, $PatchedName) {
     $f = "$variantDir\$n.dll"
     $variants[$n] = [pscustomobject]@{ Name = $n; File = $f; Hash = (Get-FileHash $f).Hash; Version = (Get-Item $f).VersionInfo.ProductVersion }
 }
-if ($variants['orig'].Hash -eq $variants[$PatchedName].Hash) { throw 'orig and patched VBCSCompiler.dll are identical' }
+if ($variants[$BaseName].Hash -eq $variants[$PatchedName].Hash) { throw "$BaseName and $PatchedName VBCSCompiler.dll are identical" }
 
 $env:DOTNET_ROOT = $sdkRoot
 $env:PATH = "$sdkRoot;$env:PATH"
@@ -146,16 +158,18 @@ function Stop-BuildServers {
     if ($ids) { Stop-Process -Id $ids -Force -ErrorAction SilentlyContinue }
 }
 
-function Set-Variant([string]$name) {
-    $v = $variants[$name]
-    if ((Get-FileHash $vbcsDll).Hash -eq $v.Hash) { Stop-CompilerServers; return }
+function Copy-ServerDll([string]$file, [string]$name) {
+    $hash = (Get-FileHash $file).Hash
     Stop-CompilerServers
+    if ((Get-FileHash $vbcsDll).Hash -eq $hash) { return }
     for ($i = 0; ; $i++) {
-        try { Copy-Item $v.File $vbcsDll -Force -ErrorAction Stop; break }
+        try { Copy-Item $file $vbcsDll -Force -ErrorAction Stop; break }
         catch { if ($i -ge 10) { throw }; Start-Sleep -Milliseconds 500; Stop-CompilerServers }
     }
-    if ((Get-FileHash $vbcsDll).Hash -ne $v.Hash) { throw "Failed to switch VBCSCompiler.dll to $name" }
+    if ((Get-FileHash $vbcsDll).Hash -ne $hash) { throw "Failed to switch VBCSCompiler.dll to $name" }
 }
+
+function Set-Variant([string]$name) { Copy-ServerDll $variants[$name].File $name }
 
 # ---------------------------------------------------------------------------------------------------------------
 # Sources
@@ -248,7 +262,8 @@ function Invoke-Build($r, [string]$slnFull, [string]$variant, [int]$block, [stri
 $all = Get-Content "$PSScriptRoot\repos.json" -Raw | ConvertFrom-Json
 # `pwsh -File x.ps1 -Repos a,b` passes one string, so accept comma-separated names too.
 $Repos = @($Repos | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
-$Blocks = @($Blocks | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ } | ForEach-Object { if ($_ -eq 'patched') { $PatchedName } else { $_ } })
+$Blocks = @($Blocks | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ } |
+        ForEach-Object { if ($_ -eq 'patched') { $PatchedName } elseif ($_ -in 'orig', 'base') { $BaseName } else { $_ } })
 foreach ($b in $Blocks) { if (-not $variants.Contains($b)) { throw "Unknown block variant $b" } }
 $sel = if ($Repos) { foreach ($n in $Repos) { $x = $all | Where-Object name -eq $n; if (-not $x) { throw "Unknown repo $n" }; $x } } else { $all }
 
@@ -257,10 +272,10 @@ $meta = [ordered]@{ run = $RunId; machine = $env:COMPUTERNAME; cpu = ($cpu | Sel
     cores = ($cpu | Measure-Object NumberOfCores -Sum).Sum; logical = ($cpu | Measure-Object NumberOfLogicalProcessors -Sum).Sum
     ramGB = [math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB); os = [Environment]::OSVersion.VersionString
     arch = $env:PROCESSOR_ARCHITECTURE; sdk = $sdkVer; sdkRoot = $sdkRoot; blocks = $Blocks; perBlock = $PerBlock
-    variants = @($variants.Values); repos = @($sel) }
+    baseName = $BaseName; variants = @($variants.Values); repos = @($sel) }
 $meta | ConvertTo-Json -Depth 5 | Set-Content (Join-Path $resultsDir "$RunId.meta.json")
 Log ("Run $RunId on $($meta.cpu.Trim()) ($($meta.logical) logical), SDK $sdkVer in $sdkRoot; blocks $($Blocks -join ',') x $PerBlock; " +
-    "orig $($variants['orig'].Hash.Substring(0, 8)) vs $PatchedName $($variants[$PatchedName].Hash.Substring(0, 8)) ($($variants[$PatchedName].Version))")
+    "$BaseName $($variants[$BaseName].Hash.Substring(0, 8)) ($($variants[$BaseName].Version)) vs $PatchedName $($variants[$PatchedName].Hash.Substring(0, 8)) ($($variants[$PatchedName].Version))")
 
 try {
     foreach ($r in $sel) {
@@ -281,6 +296,10 @@ try {
                 if ($PrepareOnly) { continue }
 
                 Stop-BuildServers
+                for ($i = 1; $i -le $BurnIn; $i++) {
+                    Set-Variant $Blocks[0]
+                    Invoke-Build $r $slnFull $Blocks[0] -1 'burnin' $i | Out-Null
+                }
                 for ($b = 0; $b -lt $Blocks.Count; $b++) {
                     Set-Variant $Blocks[$b]
                     $w = Invoke-Build $r $slnFull $Blocks[$b] $b 'warmup' 0
@@ -296,7 +315,7 @@ try {
     }
 } finally {
     Stop-BuildServers
-    Set-Variant 'orig'
+    Copy-ServerDll "$variantDir\shipped.dll" 'shipped'
 }
 Show-Summary
 if ($MetricsCsv -and (Test-Path $resultsFile)) {

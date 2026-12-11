@@ -55,8 +55,10 @@ dotnet build Aspire.slnx --no-restore
   servers are restarted. No re-prep needed.
 - Experiment: `net_aspire:vbcs_patch=1|2` swaps in a patched SDK 11.0.100 compiler server whose
   `BuildRequest.ReadAsync` reads the whole request before parsing it (see `net_aspire_resources\vbcs_patch\README.md`):
-  `1` reads into `new byte[length]`, `2` into a buffer rented from `ArrayPool<byte>.Shared`. Rows can switch between
-  the two variants directly; the SDK's original file is restored by the next run without the option and by teardown.
+  `1` reads into `new byte[length]`, `2` into a buffer rented from `ArrayPool<byte>.Shared`; `3` is the control, the same
+  sources and build without the fix (the patched files are IL-only rebuilds while the SDK's own is ReadyToRun, so
+  `3` vs `2` isolates the fix). Rows can switch between the variants directly; the SDK's original file is restored by
+  the next run without the option and by teardown.
 - Experiment: `net_aspire:cpu_bench=1` (and `mac_net_aspire:cpu_bench=1` on macOS) runs
   `net_aspire_resources\cpu_bench\CpuBench.dll` in each loop instead of clean/restore/build: the same IL on both
   platforms, run by the SDK's own .NET runtime. Its integer, floating-point, allocation, dictionary and in-memory
@@ -66,10 +68,12 @@ dotnet build Aspire.slnx --no-restore
   whether the patched compiler server also helps other projects. `net_aspire_resources\oss_bench\Invoke-OssBench.ps1`
   makes one private copy of the active SDK under `<drive>\hobl_bin\oss_bench\sdk\bench` (the system install is not
   modified), shallow-clones the pinned commits from `oss_bench\repos.json`, points their `global.json` at that SDK and
-  restores once (falling back to Microsoft's nuget.org mirror if api.nuget.org is unreachable). Per repository it runs
-  blocks `orig,patched,patched,orig`: each block stops the copy's compiler server, switches its `VBCSCompiler.dll`
-  (original vs `vbcs_patch\VBCSCompiler.pooled.dll`), builds once as warm-up and `oss_bench_per_block` (default 2)
-  times measured, each build being `dotnet clean` + timed `dotnet build --no-restore`; MSBuild nodes stay warm. (Two SDK
+  restores once (falling back to Microsoft's nuget.org mirror if api.nuget.org is unreachable). Per repository it builds
+  once untimed (burn-in), then runs blocks `A,B,B,A`: each block stops the copy's compiler server, switches its
+  `VBCSCompiler.dll`, builds once as warm-up and `oss_bench_per_block` (default 2) times measured, each build being
+  `dotnet clean` + timed `dotnet build --no-restore`; MSBuild nodes stay warm. `oss_bench_variants=A:B` (default
+  `orig:pooled`) picks the servers: `orig` (the SDK's own) or a `vbcs_patch` variant (`buffered`, `pooled`, `rebuilt`),
+  e.g. `rebuilt:pooled` to measure the fix alone. (Two SDK
   copies side by side are not used: SDK 11 MSBuild nodes are `MSBuild.exe` processes found by name, so the two copies'
   hosts probe each other's nodes and one copy keeps starting cold nodes.) The row runs once (`loops` is ignored);
   per-build results are in `hobl_data\oss_bench\<run>.ndjson`, per-repo means in the metrics CSV (`<repo>_orig`,

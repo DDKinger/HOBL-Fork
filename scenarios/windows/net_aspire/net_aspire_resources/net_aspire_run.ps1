@@ -16,11 +16,14 @@ param(
     [string]$powerPolicy = "",
     [switch]$shutdownBuildServers,
     [switch]$vbcsPatch,
-    [ValidateSet("buffered", "pooled")]
+    [ValidateSet("buffered", "pooled", "rebuilt")]
     [string]$vbcsPatchVariant = "buffered",
     [switch]$cpuBench,
     [string]$ossBench = "",
-    [int]$ossBenchPerBlock = 2
+    [int]$ossBenchPerBlock = 2,
+    # <A>:<B> compiler servers for -ossBench: orig (the SDK's own) or a vbcs_patch variant (buffered, pooled, rebuilt).
+    [ValidatePattern('^(orig|buffered|pooled|rebuilt):(orig|buffered|pooled|rebuilt)$')]
+    [string]$ossBenchVariants = "orig:pooled"
 )
 
 # Require PowerShell > 7
@@ -280,8 +283,10 @@ function applyPowerPolicy {
 # the state file so it can be restored by the next run without -vbcsPatch or by the teardown script.
 $vbcsStateFile = "$scriptDrive\hobl_bin\net_aspire_vbcs_patch.txt"
 $vbcsBackupFile = "$scriptDrive\hobl_bin\net_aspire_vbcs_original.dll"
-# buffered = the request is read into new byte[length]; pooled = the same with a buffer rented from ArrayPool<byte>.Shared.
-$vbcsPatchFile = "$PSScriptRoot\vbcs_patch\$(if ($vbcsPatchVariant -eq 'pooled') { 'VBCSCompiler.pooled.dll' } else { 'VBCSCompiler.dll' })"
+# buffered = the request is read into new byte[length]; pooled = the same with a buffer rented from ArrayPool<byte>.Shared;
+# rebuilt = control: the same sources and build without the fix (IL-only like the others; the SDK's original is ReadyToRun).
+$vbcsPatchFiles = @{ buffered = 'VBCSCompiler.dll'; pooled = 'VBCSCompiler.pooled.dll'; rebuilt = 'VBCSCompiler.rebuilt.dll' }
+$vbcsPatchFile = "$PSScriptRoot\vbcs_patch\$($vbcsPatchFiles[$vbcsPatchVariant])"
 $vbcsPatchRoslynVersion = "5.12.0-1.26529.118+297acf930fb0f5c07fd4e51d78e521b4ad2e5d1f"
 
 function stopCompilerServers {
@@ -462,11 +467,18 @@ if ($ossBench) {
     $ossRoot = "$scriptDrive\hobl_bin\oss_bench"
     $ossRunId = Get-Date -Format 'yyyyMMdd_HHmmss'
     $ossSdkVersion = (dotnet --version 2>&1 | Out-String).Trim()
-    "-- OSS bench: repos $ossBench, $ossBenchPerBlock builds per block, SDK $ossSdkVersion, root $ossRoot, run $ossRunId" | log
+    $ossBase, $ossPatched = $ossBenchVariants -split ':'
+    if ($ossBase -eq $ossPatched -or $ossPatched -eq 'orig') {
+        " ERROR - -ossBenchVariants needs two different variants and B cannot be orig: $ossBenchVariants" | log
+        Exit 1
+    }
+    $ossArgs = @{ PatchedDll = "$PSScriptRoot\vbcs_patch\$($vbcsPatchFiles[$ossPatched])"; PatchedName = $ossPatched }
+    if ($ossBase -ne 'orig') { $ossArgs.BaseDll = "$PSScriptRoot\vbcs_patch\$($vbcsPatchFiles[$ossBase])"; $ossArgs.BaseName = $ossBase }
+    "-- OSS bench: repos $ossBench, $ossBase vs $ossPatched, $ossBenchPerBlock builds per block, SDK $ossSdkVersion, root $ossRoot, run $ossRunId" | log
     Write-RunPhaseMarker "phase.run_prep.end"
     Write-RunPhaseMarker "phase.run_build.start"
     & "$PSScriptRoot\oss_bench\Invoke-OssBench.ps1" -Root $ossRoot -SdkSource (Split-Path $dotnetCmd.Source -Parent) `
-        -SdkVersion $ossSdkVersion -PatchedDll "$PSScriptRoot\vbcs_patch\VBCSCompiler.pooled.dll" -Repos $ossBench `
+        -SdkVersion $ossSdkVersion @ossArgs -Repos $ossBench `
         -PerBlock $ossBenchPerBlock -RunId $ossRunId -MetricsCsv $metricsFile -NuGetMirror auto *>&1 | ForEach-Object { "$_" | log }
     Write-RunPhaseMarker "phase.run_build.end"
     $ossOut = "$scriptDrive\hobl_data\oss_bench"
