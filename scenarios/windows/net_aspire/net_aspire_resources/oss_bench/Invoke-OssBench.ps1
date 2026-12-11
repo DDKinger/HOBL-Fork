@@ -1,25 +1,29 @@
 <#
 .SYNOPSIS
-A/B benchmark of full builds of open-source .NET repositories with two copies of the same .NET SDK that differ only
-in Roslyn's compiler server (sdk\<ver>\Roslyn\bincore\VBCSCompiler.dll): the shipped one ("orig") and a patched one.
+A/B benchmark of full builds of open-source .NET repositories with Roslyn's original compiler server
+(sdk\<ver>\Roslyn\bincore\VBCSCompiler.dll) and a patched one, swapped inside one private copy of the .NET SDK.
 
 .DESCRIPTION
-Each SDK copy gets its own compiler-server pipe and its own MSBuild node pool (both are derived from the install
-path), so the two variants never share a warm server and can be interleaved without restarting anything.
+One SDK copy is used for both variants, as HOBL does on the DUT. Two copies side by side do not work: in SDK 11 the
+MSBuild worker nodes are MSBuild.exe processes that a build host finds by process name, so each host also probes the
+other copy's nodes (handshake failures, 0 ms connect timeouts) and one of the copies keeps launching cold nodes.
 
 Per repository (repos.json):
   1. Shallow-fetch the pinned commit (idempotent).
-  2. Rewrite the "sdk" section of every global.json between the solution folder and the repo root to the copies' SDK
+  2. Rewrite the "sdk" section of every global.json between the solution folder and the repo root to the copy's SDK
      version (other sections such as msbuild-sdks are kept), so that the private SDK is selected.
-  3. Restore once with the orig copy (NuGet audit off).
-  4. Shut down both copies' build servers, one warm-up build per variant (dropped), then -Pairs pairs in ABBA order.
-     Every build is `dotnet clean` (untimed) + `dotnet build --no-restore` (timed), as in the HOBL net_aspire scenario.
+  3. Restore once (NuGet audit off).
+  4. Shut down the copy's build servers, then for each block of -Blocks (default orig,patched,patched,orig): stop the
+     copy's compiler servers, switch VBCSCompiler.dll, one warm-up build (dropped), -PerBlock measured builds. MSBuild
+     nodes and the MSBuild server stay warm across blocks. Every build is `dotnet clean` (untimed) +
+     `dotnet build --no-restore` (timed), as in the HOBL net_aspire scenario.
+The original DLL is put back at the end.
 
 Writes <Root>\results\<RunId>.ndjson (one line per build), <Root>\results\<RunId>.meta.json, logs under
 <Root>\logs\<RunId>\, and prints a per-repo summary (also with -SummaryOnly -RunId <id>).
 
 .EXAMPLE
-pwsh -NoProfile -File Invoke-OssBench.ps1 -Repos Polly,jellyfin -Pairs 3
+pwsh -NoProfile -File Invoke-OssBench.ps1 -Repos Polly,jellyfin -PerBlock 2
 #>
 [CmdletBinding()]
 param(
@@ -30,9 +34,11 @@ param(
     [string]$PatchedDll = "$PSScriptRoot\..\analysis\roslyn\vbcs-patch\bin\Release\net10.0\VBCSCompiler.dll",
     [string]$PatchedName = 'pooled',
     [string[]]$Repos,
-    [int]$Pairs = 3,
+    # Block order; 'patched' stands for -PatchedName. ABBA cancels linear drift.
+    [string[]]$Blocks = @('orig', 'patched', 'patched', 'orig'),
+    [int]$PerBlock = 2,
     # Networks that block api.nuget.org: nuget.org URLs in the clones' nuget.config files are replaced by this mirror
-    # (source keys are kept, so packageSourceMapping still applies).
+    # (source keys are kept, so packageSourceMapping still applies). 'auto' = only if api.nuget.org is unreachable.
     [string]$NuGetMirror,
     [switch]$PrepareOnly,
     [switch]$SummaryOnly,
@@ -53,6 +59,12 @@ function Log([string]$m) {
     Add-Content -Path $script:logFile -Value $line
 }
 
+function Get-Stats([double[]]$x) {
+    $mean = ($x | Measure-Object -Average).Average
+    $sd = if ($x.Count -gt 1) { [math]::Sqrt((($x | ForEach-Object { ($_ - $mean) * ($_ - $mean) }) | Measure-Object -Sum).Sum / ($x.Count - 1)) } else { 0 }
+    [pscustomobject]@{ Mean = $mean; Sd = $sd; N = $x.Count }
+}
+
 function Show-Summary {
     if (-not (Test-Path $resultsFile)) { Log "No results in $resultsFile"; return }
     $rows = @(Get-Content $resultsFile | ForEach-Object { $_ | ConvertFrom-Json })
@@ -63,16 +75,11 @@ function Show-Summary {
         $a = @($m | Where-Object { $_.variant -eq 'orig' -and $_.exit -eq 0 })
         $b = @($m | Where-Object { $_.variant -ne 'orig' -and $_.exit -eq 0 })
         if (-not $a -or -not $b) { Log ('{0,-16} incomplete ({1} orig, {2} patched, {3} failed)' -f $g.Name, $a.Count, $b.Count, $bad.Count); continue }
-        $ma = ($a | Measure-Object secs -Average).Average
-        $mb = ($b | Measure-Object secs -Average).Average
-        $diffs = foreach ($n in ($a.n | Sort-Object -Unique)) {
-            $x = $a | Where-Object n -eq $n; $y = $b | Where-Object n -eq $n
-            if ($x -and $y) { $y.secs - $x.secs }
-        }
-        $sd = if ($diffs.Count -gt 1) { $mean = ($diffs | Measure-Object -Average).Average; [math]::Sqrt((($diffs | ForEach-Object { ($_ - $mean) * ($_ - $mean) }) | Measure-Object -Sum).Sum / ($diffs.Count - 1)) } else { 0 }
-        Log ('{0,-16} orig {1,7:N2}s [{2}]  {3} {4,7:N2}s [{5}]  delta {6,6:N2}s ({7,5:N1}%)  pair diffs [{8}] sd {9:N2}{10}' -f $g.Name, $ma,
-            (($a | ForEach-Object { '{0:N1}' -f $_.secs }) -join ' '), $b[0].variant, $mb, (($b | ForEach-Object { '{0:N1}' -f $_.secs }) -join ' '),
-            ($mb - $ma), (($mb - $ma) / $ma * 100), (($diffs | ForEach-Object { '{0:+0.0;-0.0}' -f $_ }) -join ' '), $sd,
+        $sa = Get-Stats ([double[]]$a.secs); $sb = Get-Stats ([double[]]$b.secs)
+        $blocks = ($m | Where-Object { $_.exit -eq 0 } | Group-Object block | Sort-Object { [int]$_.Name } | ForEach-Object {
+                '{0}:{1:N1}' -f $(if ($_.Group[0].variant -eq 'orig') { 'O' } else { 'P' }), ($_.Group | Measure-Object secs -Average).Average }) -join ' '
+        Log ('{0,-16} orig {1,7:N2}s (sd {2:N2}, n {3})  {4} {5,7:N2}s (sd {6:N2}, n {7})  delta {8,6:N2}s ({9,5:N1}%)  blocks [{10}]{11}' -f $g.Name,
+            $sa.Mean, $sa.Sd, $sa.N, $b[0].variant, $sb.Mean, $sb.Sd, $sb.N, ($sb.Mean - $sa.Mean), (($sb.Mean - $sa.Mean) / $sa.Mean * 100), $blocks,
             $(if ($bad) { "  ($($bad.Count) failed builds excluded)" } else { '' }))
     }
 }
@@ -82,47 +89,81 @@ foreach ($k in 'DOTNET_CLI_TELEMETRY_OPTOUT', 'DOTNET_NOLOGO', 'DOTNET_SKIP_FIRS
 $env:DOTNET_MULTILEVEL_LOOKUP = '0'
 $env:DOTNET_GENERATE_ASPNET_CERTIFICATE = 'false'
 foreach ($k in 'MSBuildSDKsPath', 'MSBUILD_EXE_PATH', 'MSBuildExtensionsPath', 'DOTNET_HOST_PATH') { Remove-Item "env:$k" -ErrorAction SilentlyContinue }
-$basePath = $env:PATH
 
-function Use-Sdk($sdk) {
-    $env:DOTNET_ROOT = $sdk.Root
-    $env:PATH = "$($sdk.Root);$basePath"
-}
-
-function New-SdkCopy([string]$name, [string]$dll) {
-    $dest = Join-Path $Root "sdk\$name"
-    if (-not (Test-Path "$dest\dotnet.exe") -or ($SdkVersion -and -not (Test-Path "$dest\sdk\$SdkVersion"))) {
-        $skip = @()
-        if ($SdkVersion) {
-            if (-not (Test-Path "$SdkSource\sdk\$SdkVersion")) { throw "SDK $SdkVersion not found in $SdkSource" }
-            $skip = @(Get-ChildItem "$SdkSource\sdk" -Directory | Where-Object Name -ne $SdkVersion | ForEach-Object FullName)
-        }
-        Log "Copying $SdkSource -> $dest$(if ($skip) { " (without $($skip.Count) other SDK folders)" })"
-        robocopy $SdkSource $dest /E /NFL /NDL /NJH /NJS /NP /MT:16 $(if ($skip) { '/XD'; $skip }) | Out-Null
-        if ($LASTEXITCODE -ge 8) { throw "robocopy failed ($LASTEXITCODE)" }
+# ---------------------------------------------------------------------------------------------------------------
+# SDK copy and compiler-server variants
+# ---------------------------------------------------------------------------------------------------------------
+$sdkRoot = Join-Path $Root 'sdk\bench'
+$variantDir = Join-Path $Root 'sdk\variants'
+if (-not (Test-Path "$sdkRoot\dotnet.exe") -or ($SdkVersion -and -not (Test-Path "$sdkRoot\sdk\$SdkVersion"))) {
+    $skip = @()
+    if ($SdkVersion) {
+        if (-not (Test-Path "$SdkSource\sdk\$SdkVersion")) { throw "SDK $SdkVersion not found in $SdkSource" }
+        $skip = @(Get-ChildItem "$SdkSource\sdk" -Directory | Where-Object Name -ne $SdkVersion | ForEach-Object FullName)
     }
-    $ver = @(Get-ChildItem "$dest\sdk" -Directory)
-    if ($ver.Count -ne 1) { throw "Expected exactly one SDK in $dest\sdk" }
-    $target = "$dest\sdk\$($ver[0].Name)\Roslyn\bincore\VBCSCompiler.dll"
-    $src = if ($dll) { $dll } else { "$SdkSource\sdk\$($ver[0].Name)\Roslyn\bincore\VBCSCompiler.dll" }
-    if ((Get-FileHash $target).Hash -ne (Get-FileHash $src).Hash) { Copy-Item $src $target -Force }
-    [pscustomobject]@{ Name = $name; Root = $dest; SdkVersion = $ver[0].Name; Dll = $target
-        Hash = (Get-FileHash $target).Hash; Version = (Get-Item $target).VersionInfo.ProductVersion }
+    Remove-Item $sdkRoot -Recurse -Force -ErrorAction SilentlyContinue
+    Log "Copying $SdkSource -> $sdkRoot$(if ($skip) { " (without $($skip.Count) other SDK folders)" })"
+    robocopy $SdkSource $sdkRoot /E /NFL /NDL /NJH /NJS /NP /MT:16 $(if ($skip) { '/XD'; $skip }) | Out-Null
+    if ($LASTEXITCODE -ge 8) { throw "robocopy failed ($LASTEXITCODE)" }
+}
+$sdkVer = @(Get-ChildItem "$sdkRoot\sdk" -Directory)
+if ($sdkVer.Count -ne 1) { throw "Expected exactly one SDK in $sdkRoot\sdk" }
+$sdkVer = $sdkVer[0].Name
+$vbcsDll = "$sdkRoot\sdk\$sdkVer\Roslyn\bincore\VBCSCompiler.dll"
+New-Item -ItemType Directory -Force $variantDir | Out-Null
+$sourceDll = "$SdkSource\sdk\$sdkVer\Roslyn\bincore\VBCSCompiler.dll"
+Copy-Item $sourceDll "$variantDir\orig.dll" -Force
+Copy-Item (Resolve-Path $PatchedDll).Path "$variantDir\$PatchedName.dll" -Force
+$variants = [ordered]@{}
+foreach ($n in 'orig', $PatchedName) {
+    $f = "$variantDir\$n.dll"
+    $variants[$n] = [pscustomobject]@{ Name = $n; File = $f; Hash = (Get-FileHash $f).Hash; Version = (Get-Item $f).VersionInfo.ProductVersion }
+}
+if ($variants['orig'].Hash -eq $variants[$PatchedName].Hash) { throw 'orig and patched VBCSCompiler.dll are identical' }
+
+$env:DOTNET_ROOT = $sdkRoot
+$env:PATH = "$sdkRoot;$env:PATH"
+$dotnet = "$sdkRoot\dotnet.exe"
+
+function Get-CompilerServerIds {
+    @(Get-Process -Name VBCSCompiler -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.StartsWith($sdkRoot, 'OrdinalIgnoreCase') } | ForEach-Object Id)
 }
 
-function Get-Servers($sdk) {
-    @(Get-Process -Name VBCSCompiler -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.StartsWith($sdk.Root, 'OrdinalIgnoreCase') })
+function Stop-CompilerServers {
+    $ids = Get-CompilerServerIds
+    if ($ids) {
+        Stop-Process -Id $ids -Force -ErrorAction SilentlyContinue
+        foreach ($id in $ids) { try { (Get-Process -Id $id -ErrorAction Stop).WaitForExit(10000) | Out-Null } catch { } }
+    }
 }
 
-function Stop-BuildServers($sdk) {
-    Use-Sdk $sdk
-    & "$($sdk.Root)\dotnet.exe" build-server shutdown *> $null
-    $s = Get-Servers $sdk
-    if ($s) { $s | Stop-Process -Force -ErrorAction SilentlyContinue; $s | ForEach-Object { $_.WaitForExit(10000) | Out-Null } }
-    # Leftover MSBuild nodes of this copy only (never touches dotnet processes of other installs).
-    Get-CimInstance Win32_Process -Filter "Name='dotnet.exe'" |
-        Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($sdk.Root, 'OrdinalIgnoreCase') } |
-        ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+function Stop-BuildServers {
+    # MSBuild server, MSBuild nodes (MSBuild.exe), compiler and Razor servers of this copy only.
+    & $dotnet build-server shutdown *> $null
+    Stop-CompilerServers
+    $ids = @(Get-CimInstance Win32_Process -Filter "Name='MSBuild.exe' OR Name='dotnet.exe'" |
+            Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($sdkRoot, 'OrdinalIgnoreCase') } | ForEach-Object ProcessId)
+    if ($ids) { Stop-Process -Id $ids -Force -ErrorAction SilentlyContinue }
+}
+
+function Set-Variant([string]$name) {
+    $v = $variants[$name]
+    if ((Get-FileHash $vbcsDll).Hash -eq $v.Hash) { Stop-CompilerServers; return }
+    Stop-CompilerServers
+    for ($i = 0; ; $i++) {
+        try { Copy-Item $v.File $vbcsDll -Force -ErrorAction Stop; break }
+        catch { if ($i -ge 10) { throw }; Start-Sleep -Milliseconds 500; Stop-CompilerServers }
+    }
+    if ((Get-FileHash $vbcsDll).Hash -ne $v.Hash) { throw "Failed to switch VBCSCompiler.dll to $name" }
+}
+
+# ---------------------------------------------------------------------------------------------------------------
+# Sources
+# ---------------------------------------------------------------------------------------------------------------
+if ($NuGetMirror -eq 'auto') {
+    $NuGetMirror = $null
+    try { Invoke-WebRequest https://api.nuget.org/v3/index.json -UseBasicParsing -TimeoutSec 20 | Out-Null }
+    catch { $NuGetMirror = 'https://packagefeedproxy.microsoft.io/nuget/v3/index.json'; Log "api.nuget.org unreachable ($($_.Exception.Message)); using $NuGetMirror" }
 }
 
 function Sync-Repo($r) {
@@ -164,13 +205,6 @@ function Set-GlobalJson([string]$repoDir, [string]$slnFull, [string]$ver) {
     }
 }
 
-if ($NuGetMirror -eq 'auto') {
-    # Use nuget.org when reachable, otherwise Microsoft's nuget.org mirror (corp networks that block nuget.org).
-    $NuGetMirror = $null
-    try { Invoke-WebRequest https://api.nuget.org/v3/index.json -UseBasicParsing -TimeoutSec 20 | Out-Null }
-    catch { $NuGetMirror = 'https://packagefeedproxy.microsoft.io/nuget/v3/index.json'; Log "api.nuget.org unreachable ($($_.Exception.Message)); using $NuGetMirror" }
-}
-
 function Set-NuGetMirror([string]$repoDir) {
     if (-not $NuGetMirror) { return }
     foreach ($f in Get-ChildItem $repoDir -Recurse -File -Filter nuget.config -ErrorAction SilentlyContinue) {
@@ -180,75 +214,79 @@ function Set-NuGetMirror([string]$repoDir) {
     }
 }
 
+# ---------------------------------------------------------------------------------------------------------------
+# Builds
+# ---------------------------------------------------------------------------------------------------------------
 $common = @('-nologo', '-tl:off', '-p:NuGetAudit=false', '-p:TreatWarningsAsErrors=false',
     '-p:MSBuildTreatWarningsAsErrors=false', '-p:CodeAnalysisTreatWarningsAsErrors=false')
 
-function Invoke-Build($r, [string]$slnFull, $sdk, [string]$kind, [int]$n) {
-    Use-Sdk $sdk
-    $log = Join-Path $logDir ('{0}_{1}_{2}{3:00}' -f $r.name, $sdk.Name, $kind, $n)
-    & "$($sdk.Root)\dotnet.exe" clean $slnFull -v:q @common *> "$log.clean.log"
+function Invoke-Build($r, [string]$slnFull, [string]$variant, [int]$block, [string]$kind, [int]$n) {
+    $log = Join-Path $logDir ('{0}_b{1}_{2}_{3}{4}' -f $r.name, $block, $variant, $kind, $n)
+    & $dotnet clean $slnFull -v:q @common *> "$log.clean.log"
     $sw = [Diagnostics.Stopwatch]::StartNew()
-    & "$($sdk.Root)\dotnet.exe" build $slnFull --no-restore -v:m @common *> "$log.build.log"
+    & $dotnet build $slnFull --no-restore -v:m @common *> "$log.build.log"
     $exit = $LASTEXITCODE
     $sw.Stop()
-    $rec = [ordered]@{ run = $RunId; repo = $r.name; variant = $sdk.Name; kind = $kind; n = $n
-        secs = [math]::Round($sw.Elapsed.TotalSeconds, 2); exit = $exit; servers = (Get-Servers $sdk).Count; at = (Get-Date -Format o) }
+    $rec = [ordered]@{ run = $RunId; repo = $r.name; variant = $variant; block = $block; kind = $kind; n = $n
+        secs = [math]::Round($sw.Elapsed.TotalSeconds, 2); exit = $exit; servers = (Get-CompilerServerIds).Count
+        dll = (Get-FileHash $vbcsDll).Hash.Substring(0, 8); at = (Get-Date -Format o) }
     ($rec | ConvertTo-Json -Compress) | Add-Content $resultsFile
-    Log ('{0,-16} {1,-7} {2,-7} #{3}: {4,8:N2}s exit {5} servers {6}' -f $r.name, $sdk.Name, $kind, $n, $rec.secs, $exit, $rec.servers)
+    Log ('{0,-16} b{1} {2,-7} {3,-7} #{4}: {5,8:N2}s exit {6} servers {7} dll {8}' -f $r.name, $block, $variant, $kind, $n, $rec.secs, $exit, $rec.servers, $rec.dll)
     $rec
 }
 
 $all = Get-Content "$PSScriptRoot\repos.json" -Raw | ConvertFrom-Json
 # `pwsh -File x.ps1 -Repos a,b` passes one string, so accept comma-separated names too.
 $Repos = @($Repos | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+$Blocks = @($Blocks | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ } | ForEach-Object { if ($_ -eq 'patched') { $PatchedName } else { $_ } })
+foreach ($b in $Blocks) { if (-not $variants.Contains($b)) { throw "Unknown block variant $b" } }
 $sel = if ($Repos) { foreach ($n in $Repos) { $x = $all | Where-Object name -eq $n; if (-not $x) { throw "Unknown repo $n" }; $x } } else { $all }
 
-$orig = New-SdkCopy 'orig' $null
-$patched = New-SdkCopy $PatchedName (Resolve-Path $PatchedDll).Path
-if ($orig.Hash -eq $patched.Hash) { throw 'orig and patched VBCSCompiler.dll are identical' }
 $cpu = Get-CimInstance Win32_Processor
 $meta = [ordered]@{ run = $RunId; machine = $env:COMPUTERNAME; cpu = ($cpu | Select-Object -First 1).Name
     cores = ($cpu | Measure-Object NumberOfCores -Sum).Sum; logical = ($cpu | Measure-Object NumberOfLogicalProcessors -Sum).Sum
     ramGB = [math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB); os = [Environment]::OSVersion.VersionString
-    arch = $env:PROCESSOR_ARCHITECTURE; pairs = $Pairs; sdk = @($orig, $patched); repos = @($sel) }
+    arch = $env:PROCESSOR_ARCHITECTURE; sdk = $sdkVer; sdkRoot = $sdkRoot; blocks = $Blocks; perBlock = $PerBlock
+    variants = @($variants.Values); repos = @($sel) }
 $meta | ConvertTo-Json -Depth 5 | Set-Content (Join-Path $resultsDir "$RunId.meta.json")
-Log "Run $RunId on $($meta.cpu) ($($meta.logical) logical), SDK $($orig.SdkVersion): orig $($orig.Hash.Substring(0, 8)) vs $($patched.Name) $($patched.Hash.Substring(0, 8)) ($($patched.Version))"
+Log ("Run $RunId on $($meta.cpu.Trim()) ($($meta.logical) logical), SDK $sdkVer in $sdkRoot; blocks $($Blocks -join ',') x $PerBlock; " +
+    "orig $($variants['orig'].Hash.Substring(0, 8)) vs $PatchedName $($variants[$PatchedName].Hash.Substring(0, 8)) ($($variants[$PatchedName].Version))")
 
-foreach ($r in $sel) {
-    try {
-        $dir = Sync-Repo $r
-        $slnFull = Join-Path $dir $r.sln
-        if (-not (Test-Path $slnFull)) { throw "Solution not found: $slnFull" }
-        Set-GlobalJson $dir $slnFull $orig.SdkVersion
-        Set-NuGetMirror $dir
-        Push-Location (Split-Path $slnFull -Parent)
+try {
+    foreach ($r in $sel) {
         try {
-            Use-Sdk $orig
-            $restoreLog = Join-Path $logDir "$($r.name)_restore.log"
-            $sw = [Diagnostics.Stopwatch]::StartNew()
-            & "$($orig.Root)\dotnet.exe" restore $slnFull -v:m @common *> $restoreLog
-            if ($LASTEXITCODE) { throw "restore failed ($LASTEXITCODE), see $restoreLog" }
-            Log ('{0,-16} restored in {1:N0}s' -f $r.name, $sw.Elapsed.TotalSeconds)
-            if ($PrepareOnly) { continue }
+            $dir = Sync-Repo $r
+            $slnFull = Join-Path $dir $r.sln
+            if (-not (Test-Path $slnFull)) { throw "Solution not found: $slnFull" }
+            Set-GlobalJson $dir $slnFull $sdkVer
+            Set-NuGetMirror $dir
+            Push-Location (Split-Path $slnFull -Parent)
+            try {
+                $restoreLog = Join-Path $logDir "$($r.name)_restore.log"
+                $sw = [Diagnostics.Stopwatch]::StartNew()
+                & $dotnet restore $slnFull -v:m @common *> $restoreLog
+                if ($LASTEXITCODE) { throw "restore failed ($LASTEXITCODE), see $restoreLog" }
+                Log ('{0,-16} restored in {1:N0}s' -f $r.name, $sw.Elapsed.TotalSeconds)
+                if ($PrepareOnly) { continue }
 
-            Stop-BuildServers $orig
-            Stop-BuildServers $patched
-            $w1 = Invoke-Build $r $slnFull $orig 'warmup' 0
-            $w2 = Invoke-Build $r $slnFull $patched 'warmup' 0
-            if ($w1.exit -or $w2.exit) { Log "$($r.name): warm-up build failed, skipping (see logs)"; continue }
-            for ($i = 1; $i -le $Pairs; $i++) {
-                $order = if ($i % 2) { @($orig, $patched) } else { @($patched, $orig) }
-                foreach ($s in $order) { Invoke-Build $r $slnFull $s 'measure' $i | Out-Null }
+                Stop-BuildServers
+                for ($b = 0; $b -lt $Blocks.Count; $b++) {
+                    Set-Variant $Blocks[$b]
+                    $w = Invoke-Build $r $slnFull $Blocks[$b] $b 'warmup' 0
+                    if ($w.exit) { throw "warm-up build failed (see logs)" }
+                    for ($i = 1; $i -le $PerBlock; $i++) { Invoke-Build $r $slnFull $Blocks[$b] $b 'measure' $i | Out-Null }
+                }
+            } finally {
+                Pop-Location
             }
-        } finally {
-            Pop-Location
+        } catch {
+            Log "$($r.name): ERROR $($_.Exception.Message)"
         }
-    } catch {
-        Log "$($r.name): ERROR $($_.Exception.Message)"
     }
+} finally {
+    Stop-BuildServers
+    Set-Variant 'orig'
 }
-Stop-BuildServers $orig
-Stop-BuildServers $patched
 Show-Summary
 if ($MetricsCsv -and (Test-Path $resultsFile)) {
     $m = @(Get-Content $resultsFile | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object { $_.kind -eq 'measure' -and $_.exit -eq 0 })

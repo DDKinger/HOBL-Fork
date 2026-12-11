@@ -64,14 +64,17 @@ dotnet build Aspire.slnx --no-restore
   (source: DevHeavyOpt `tools/dut/cpu-bench`).
 - Experiment: `net_aspire:oss_bench=orleans,jellyfin` builds open-source repositories instead of Aspire, to check
   whether the patched compiler server also helps other projects. `net_aspire_resources\oss_bench\Invoke-OssBench.ps1`
-  makes two private copies of the active SDK under `<drive>\hobl_bin\oss_bench\sdk` (the system install is not
-  modified) that differ only in `VBCSCompiler.dll` (original vs `vbcs_patch\VBCSCompiler.pooled.dll`), shallow-clones
-  the pinned commits from `oss_bench\repos.json`, points their `global.json` at the active SDK, restores once
-  (falling back to Microsoft's nuget.org mirror if api.nuget.org is unreachable), then per repository builds once per
-  variant as warm-up and `oss_bench_pairs` (default 3) pairs in ABBA order of `dotnet clean` + timed
-  `dotnet build --no-restore`. The row runs once (`loops` is ignored); per-build results are in
-  `hobl_data\oss_bench\<run>.ndjson`, per-repo means in the metrics CSV (`<repo>_orig`, `<repo>_pooled`). Clones,
-  SDK copies and build outputs stay in `hobl_bin\oss_bench` for later rows (source: DevHeavyOpt `tools/oss-bench`).
+  makes one private copy of the active SDK under `<drive>\hobl_bin\oss_bench\sdk\bench` (the system install is not
+  modified), shallow-clones the pinned commits from `oss_bench\repos.json`, points their `global.json` at that SDK and
+  restores once (falling back to Microsoft's nuget.org mirror if api.nuget.org is unreachable). Per repository it runs
+  blocks `orig,patched,patched,orig`: each block stops the copy's compiler server, switches its `VBCSCompiler.dll`
+  (original vs `vbcs_patch\VBCSCompiler.pooled.dll`), builds once as warm-up and `oss_bench_per_block` (default 2)
+  times measured, each build being `dotnet clean` + timed `dotnet build --no-restore`; MSBuild nodes stay warm. (Two SDK
+  copies side by side are not used: SDK 11 MSBuild nodes are `MSBuild.exe` processes found by name, so the two copies'
+  hosts probe each other's nodes and one copy keeps starting cold nodes.) The row runs once (`loops` is ignored);
+  per-build results are in `hobl_data\oss_bench\<run>.ndjson`, per-repo means in the metrics CSV (`<repo>_orig`,
+  `<repo>_pooled`). Clones, the SDK copy and build outputs stay in `hobl_bin\oss_bench` for later rows (source:
+  DevHeavyOpt `tools/oss-bench`).
 - `net_aspire:skip_playwright_browser_install=1` adds `-p:InstallBrowsersForPlaywright=false` to
   the timed build, matching microsoft/aspire#22815. The default `0` keeps the Aspire v17.0.0
   local Windows behavior, which runs the Playwright browser installer after build. No re-prep needed.

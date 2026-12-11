@@ -20,7 +20,7 @@ param(
     [string]$vbcsPatchVariant = "buffered",
     [switch]$cpuBench,
     [string]$ossBench = "",
-    [int]$ossBenchPairs = 3
+    [int]$ossBenchPerBlock = 2
 )
 
 # Require PowerShell > 7
@@ -456,18 +456,18 @@ if ($cpuBench) {
 # Optional: A/B build of open-source repositories instead of Aspire (experiment)
 # ============================================================================
 if ($ossBench) {
-    # Two private copies of this dotnet install (active SDK only) that differ only in Roslyn\bincore\VBCSCompiler.dll:
-    # the original and vbcs_patch\VBCSCompiler.pooled.dll. The system install is never modified. Per repo: one
-    # warm-up build per variant, then -ossBenchPairs pairs in ABBA order of clean (untimed) + build --no-restore.
+    # A private copy of this dotnet install (active SDK only) in which Roslyn\bincore\VBCSCompiler.dll is switched between
+    # the original and vbcs_patch\VBCSCompiler.pooled.dll in blocks orig,patched,patched,orig; the system install is never
+    # modified. Each block: fresh compiler server, one warm-up build, -ossBenchPerBlock clean (untimed) + timed builds.
     $ossRoot = "$scriptDrive\hobl_bin\oss_bench"
     $ossRunId = Get-Date -Format 'yyyyMMdd_HHmmss'
     $ossSdkVersion = (dotnet --version 2>&1 | Out-String).Trim()
-    "-- OSS bench: repos $ossBench, pairs $ossBenchPairs, SDK $ossSdkVersion, root $ossRoot, run $ossRunId" | log
+    "-- OSS bench: repos $ossBench, $ossBenchPerBlock builds per block, SDK $ossSdkVersion, root $ossRoot, run $ossRunId" | log
     Write-RunPhaseMarker "phase.run_prep.end"
     Write-RunPhaseMarker "phase.run_build.start"
     & "$PSScriptRoot\oss_bench\Invoke-OssBench.ps1" -Root $ossRoot -SdkSource (Split-Path $dotnetCmd.Source -Parent) `
         -SdkVersion $ossSdkVersion -PatchedDll "$PSScriptRoot\vbcs_patch\VBCSCompiler.pooled.dll" -Repos $ossBench `
-        -Pairs $ossBenchPairs -RunId $ossRunId -MetricsCsv $metricsFile -NuGetMirror auto *>&1 | ForEach-Object { "$_" | log }
+        -PerBlock $ossBenchPerBlock -RunId $ossRunId -MetricsCsv $metricsFile -NuGetMirror auto *>&1 | ForEach-Object { "$_" | log }
     Write-RunPhaseMarker "phase.run_build.end"
     $ossOut = "$scriptDrive\hobl_data\oss_bench"
     New-Item -ItemType Directory -Force $ossOut | Out-Null
