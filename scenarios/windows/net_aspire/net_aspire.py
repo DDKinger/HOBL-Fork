@@ -31,6 +31,8 @@ class NetAspire(core.app_scenario.Scenario):
     Params.setDefault(module, 'vbcs_patch', '0', desc="Experiment: swap in a patched SDK 11.0.100 compiler server (net_aspire_resources\\vbcs_patch) whose BuildRequest.ReadAsync reads the whole request before parsing: 1 = into new byte[length] (VBCSCompiler.dll), 2 = into a buffer rented from ArrayPool<byte>.Shared (VBCSCompiler.pooled.dll). The SDK's original file is restored by the next run without this option and by teardown.", valOptions=['0', '1', '2'])
     Params.setDefault(module, 'cpu_bench', '0', desc="Experiment: run the CPU benchmark (net_aspire_resources\\cpu_bench, same IL as on macOS) in each loop instead of clean/restore/build.", valOptions=['0', '1'])
     Params.setDefault(module, 'vbcs_shards', '0', desc="Experiment: spread compilations over N compiler servers (VBCSCompiler processes) instead of one, by setting SharedCompilationId from a hash of the project name (net_aspire_resources\\vbcs_shards.targets). 0 or 1 = one shared server (default).")
+    Params.setDefault(module, 'oss_bench', '', desc="Experiment: instead of Aspire, A/B-build these open-source repositories (comma-separated names from net_aspire_resources\\oss_bench\\repos.json, e.g. orleans,jellyfin) with two private copies of the active .NET SDK that differ only in VBCSCompiler.dll (original vs vbcs_patch\\VBCSCompiler.pooled.dll). The system install is not modified. Runs once per row (loops is ignored).")
+    Params.setDefault(module, 'oss_bench_pairs', '3', desc="Measured ABBA pairs per repository for oss_bench (after one warm-up build per variant).")
     Params.setDefault(module, 'power_policy', '', desc="Experiment: processor power policy for the timed build, restored afterwards. perf = EPP 0, min processor state 100%, no core parking; pcore = perf + schedule threads on performance cores only.", valOptions=['', 'perf', 'pcore'])
 
 
@@ -56,6 +58,12 @@ class NetAspire(core.app_scenario.Scenario):
         self.vbcs_shards = int(Params.get(self.module, 'vbcs_shards'))
         if not 0 <= self.vbcs_shards <= 64:
             raise ValueError(f"{self.module}:vbcs_shards must be between 0 and 64, got {self.vbcs_shards}.")
+        self.oss_bench = Params.get(self.module, 'oss_bench').strip()
+        if self.oss_bench and not re.fullmatch(r'[A-Za-z0-9_.-]+(,[A-Za-z0-9_.-]+)*', self.oss_bench):
+            raise ValueError(f"{self.module}:oss_bench must be comma-separated repository names without spaces, got {self.oss_bench!r}.")
+        self.oss_bench_pairs = int(Params.get(self.module, 'oss_bench_pairs'))
+        if not 1 <= self.oss_bench_pairs <= 20:
+            raise ValueError(f"{self.module}:oss_bench_pairs must be between 1 and 20, got {self.oss_bench_pairs}.")
         self.power_policy = Params.get(self.module, 'power_policy').strip().lower()
         if self.power_policy not in ('', 'perf', 'pcore'):
             raise ValueError(f"{self.module}:power_policy must be empty, 'perf' or 'pcore', got {self.power_policy!r}.")
@@ -116,6 +124,11 @@ class NetAspire(core.app_scenario.Scenario):
             run_args += " -cpuBench"
         if self.vbcs_shards > 1:
             run_args += f" -vbcsShards {self.vbcs_shards}"
+        if self.oss_bench:
+            # One call does all repositories, warm-ups and pairs; it can take hours, so lift _call's 30-minute default.
+            logging.info(f"Running OSS bench: {self.oss_bench} ({self.oss_bench_pairs} pairs)")
+            self._call(["pwsh", f"{self.target}\\{self.module}_run.ps1 -startTime {start_time}{run_args} -ossBench {self.oss_bench} -ossBenchPairs {self.oss_bench_pairs}"], timeout=14400)
+            return
         for i in range(int(self.loops)):
             logging.info(f"Running loop {i + 1}")
             # Restart MSBuild nodes and compiler servers before the first (warm-up) loop so they run with this study's settings.

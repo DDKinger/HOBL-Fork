@@ -18,7 +18,9 @@ param(
     [switch]$vbcsPatch,
     [ValidateSet("buffered", "pooled")]
     [string]$vbcsPatchVariant = "buffered",
-    [switch]$cpuBench
+    [switch]$cpuBench,
+    [string]$ossBench = "",
+    [int]$ossBenchPairs = 3
 )
 
 # Require PowerShell > 7
@@ -445,6 +447,34 @@ if ($cpuBench) {
     Write-RunPhaseMarker "phase.run_build.end"
     if ($benchExit -ne 0) {
         " ERROR - CPU benchmark failed with exit code $benchExit" | log
+        Exit 1
+    }
+    Exit 0
+}
+
+# ============================================================================
+# Optional: A/B build of open-source repositories instead of Aspire (experiment)
+# ============================================================================
+if ($ossBench) {
+    # Two private copies of this dotnet install (active SDK only) that differ only in Roslyn\bincore\VBCSCompiler.dll:
+    # the original and vbcs_patch\VBCSCompiler.pooled.dll. The system install is never modified. Per repo: one
+    # warm-up build per variant, then -ossBenchPairs pairs in ABBA order of clean (untimed) + build --no-restore.
+    $ossRoot = "$scriptDrive\hobl_bin\oss_bench"
+    $ossRunId = Get-Date -Format 'yyyyMMdd_HHmmss'
+    $ossSdkVersion = (dotnet --version 2>&1 | Out-String).Trim()
+    "-- OSS bench: repos $ossBench, pairs $ossBenchPairs, SDK $ossSdkVersion, root $ossRoot, run $ossRunId" | log
+    Write-RunPhaseMarker "phase.run_prep.end"
+    Write-RunPhaseMarker "phase.run_build.start"
+    & "$PSScriptRoot\oss_bench\Invoke-OssBench.ps1" -Root $ossRoot -SdkSource (Split-Path $dotnetCmd.Source -Parent) `
+        -SdkVersion $ossSdkVersion -PatchedDll "$PSScriptRoot\vbcs_patch\VBCSCompiler.pooled.dll" -Repos $ossBench `
+        -Pairs $ossBenchPairs -RunId $ossRunId -MetricsCsv $metricsFile -NuGetMirror auto *>&1 | ForEach-Object { "$_" | log }
+    Write-RunPhaseMarker "phase.run_build.end"
+    $ossOut = "$scriptDrive\hobl_data\oss_bench"
+    New-Item -ItemType Directory -Force $ossOut | Out-Null
+    Copy-Item "$ossRoot\results\$ossRunId.*" $ossOut -Force -ErrorAction SilentlyContinue
+    Copy-Item "$ossRoot\logs\$ossRunId" (Join-Path $ossOut $ossRunId) -Recurse -Force -ErrorAction SilentlyContinue
+    if (-not (Test-Path "$ossRoot\results\$ossRunId.ndjson")) {
+        " ERROR - OSS bench produced no results" | log
         Exit 1
     }
     Exit 0
