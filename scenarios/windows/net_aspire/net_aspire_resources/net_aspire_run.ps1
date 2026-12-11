@@ -28,6 +28,7 @@ param(
     [ValidateSet("", "attribute", "task")]
     [string]$cscYield = "",
     [switch]$roslynLog,
+    [switch]$codegenRelease,
     [switch]$cpuBench,
     [string]$ossBench = "",
     [int]$ossBenchPerBlock = 2,
@@ -980,6 +981,17 @@ if ($vbcsShards -gt 1) {
     $env:NET_ASPIRE_VBCS_SHARDS = "$vbcsShards"
     "-- Compiler server shards: $vbcsShards (CustomAfterMicrosoftCommonTargets=$shardTargets)" | log
 }
+if ($codegenRelease) {
+    $codegenTargets = "$PSScriptRoot\codegen_release.targets"
+    if (-not (Test-Path $codegenTargets)) {
+        " ERROR - Code generator targets not found: $codegenTargets" | log
+        Exit 1
+    }
+    # The repo builds its code generators in Debug and runs them with `dotnet exec`; codegen_release.targets compiles
+    # them (and the projects they load) optimized and without DEBUG, keeping their Debug output paths.
+    $env:CustomAfterDirectoryBuildTargets = $codegenTargets
+    "-- Code generators compiled like Release (CustomAfterDirectoryBuildTargets=$codegenTargets)" | log
+}
 if ($roslynLog) {
     # Roslyn's compiler-server client (Csc task) and server write timestamped per-request logs (server.<pid>.log) into the
     # existing directory named by RoslynCommandLineLogFile; the server reads it only at startup (restarted below on loop 1).
@@ -1067,6 +1079,11 @@ check($buildExitCode)
 removeDefenderExclusions
 restorePowerSettings
 "-- VBCSCompiler processes after build: $(@(Get-Process -Name VBCSCompiler -ErrorAction SilentlyContinue).Count)" | log
+if ($codegenRelease) {
+    $optimized = @(Select-String -Path "$logDir\net_aspire_build.log" -Pattern 'HOBL codegen_release: (\S+) \(\S*\) Optimize=true' |
+        ForEach-Object { $_.Matches[0].Groups[1].Value } | Sort-Object -Unique)
+    "-- Code generators compiled optimized: $($optimized.Count) project(s): $($optimized -join ', ')" | log
+}
 if ($roslynLog) {
     # Copy-Item can read logs that the compiler servers keep open; the logs of all loops so far accumulate in each file.
     $roslynLogCopy = "$scriptDrive\hobl_data\roslynlog"

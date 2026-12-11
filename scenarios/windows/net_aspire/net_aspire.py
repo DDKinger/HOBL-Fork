@@ -29,6 +29,7 @@ class NetAspire(core.app_scenario.Scenario):
     Params.setDefault(module, 'max_cpu_count', '0', desc="Experiment: limit MSBuild worker nodes for the timed build (-maxcpucount:N). 0 = MSBuild default (one node per logical CPU).")
     Params.setDefault(module, 'build_env', '', desc="Experiment: comma-separated NAME=VALUE environment variables for clean/restore/build, e.g. DOTNET_ThreadPool_UnfairSemaphoreSpinLimit=0. Build servers are restarted before the first loop so they pick the values up.")
     Params.setDefault(module, 'vbcs_patch', '0', desc="Experiment: swap in a patched SDK 11.0.100 compiler server (net_aspire_resources\\vbcs_patch) whose BuildRequest.ReadAsync reads the whole request before parsing: 1 = into new byte[length] (VBCSCompiler.dll), 2 = into a buffer rented from ArrayPool<byte>.Shared (VBCSCompiler.pooled.dll), 3 = control: the same sources and build without the fix (VBCSCompiler.rebuilt.dll; separates the fix from the rebuild, which is IL-only while the SDK's original is ReadyToRun). The SDK's original file is restored by the next run without this option and by teardown.", valOptions=['0', '1', '2', '3'])
+    Params.setDefault(module, 'codegen_release', '0', desc="Experiment: compile the repo's build-time code generators (ConfigurationSchemaGenerator, Aspire.Hosting.Native.CodeGeneration and the projects they load) optimized and without DEBUG as in a Release build, keeping their Debug output paths (net_aspire_resources\\codegen_release.targets via CustomAfterDirectoryBuildTargets). The Debug build runs them with dotnet exec about 74 times per build.", valOptions=['0', '1'])
     Params.setDefault(module, 'roslyn_log', '0', desc="Diagnostics: Roslyn compiler-server client/server logs (RoslynCommandLineLogFile) for every compile, written outside hobl_data while the servers hold them open and copied to hobl_data\\roslynlog after each build (about 27 MB per build). Adds a little overhead; not for timing rows.", valOptions=['0', '1'])
     Params.setDefault(module, 'cpu_bench', '0', desc="Experiment: run the CPU benchmark (net_aspire_resources\\cpu_bench, same IL as on macOS) in each loop instead of clean/restore/build.", valOptions=['0', '1'])
     Params.setDefault(module, 'vbcs_shards', '0', desc="Experiment: spread compilations over N compiler servers (VBCSCompiler processes) instead of one, by setting SharedCompilationId from a hash of the project name (net_aspire_resources\\vbcs_shards.targets). 0 or 1 = one shared server (default).")
@@ -88,6 +89,9 @@ class NetAspire(core.app_scenario.Scenario):
         if (self.vbcs_priority or self.msbuild_priority or self.csc_yield != '0') and (self.cpu_bench or self.oss_bench):
             raise ValueError(f"{self.module}:vbcs_priority, msbuild_priority and csc_yield apply to the Aspire build only; they cannot be combined with cpu_bench or oss_bench.")
         self.roslyn_log = Params.get(self.module, 'roslyn_log') == '1'
+        self.codegen_release = Params.get(self.module, 'codegen_release') == '1'
+        if self.codegen_release and (self.cpu_bench or self.oss_bench):
+            raise ValueError(f"{self.module}:codegen_release applies to the Aspire build only; it cannot be combined with cpu_bench or oss_bench.")
         drive = Params.get(self.module, 'workload_drive').strip()
         if drive:
             match = re.fullmatch(r'([A-Za-z]):?\\?', drive)
@@ -146,6 +150,8 @@ class NetAspire(core.app_scenario.Scenario):
             run_args += " -cscYield " + {'1': 'attribute', '2': 'task'}[self.csc_yield]
         if self.roslyn_log:
             run_args += " -roslynLog"
+        if self.codegen_release:
+            run_args += " -codegenRelease"
         if self.vbcs_patch != '0':
             run_args += " -vbcsPatch"
         if self.vbcs_patch == '2':

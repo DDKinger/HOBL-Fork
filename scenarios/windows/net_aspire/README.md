@@ -79,6 +79,13 @@ dotnet build Aspire.slnx --no-restore
   per-build results are in `hobl_data\oss_bench\<run>.ndjson`, per-repo means in the metrics CSV (`<repo>_orig`,
   `<repo>_pooled`). Clones, the SDK copy and build outputs stay in `hobl_bin\oss_bench` for later rows (source:
   DevHeavyOpt `tools/oss-bench`).
+- Experiment: `net_aspire:codegen_release=1` compiles the repo's build-time code generators optimized and without DEBUG, as in a
+  Release build: ConfigurationSchemaGenerator (`CoreGenerateConfigurationSchema`, 70 `dotnet exec` per build) and
+  Aspire.Hosting.Native.CodeGeneration (`GenerateNativeCSharpClient`, `GenerateNativeAts`, `GenerateProviderContract`), plus the
+  projects whose code they load (Native.Core, Ats.Abstractions, CodeGeneration.TypeScript, TypeSystem).
+  `net_aspire_resources\codegen_release.targets` is imported through `CustomAfterDirectoryBuildTargets` (after Directory.Build.targets and
+  Arcade) and sets `Optimize=true` and `DisableImplicitConfigurationDefines=true`. The output paths stay in `Debug`, so the build does the same work.
+  Evidence: `Code generators compiled optimized: 6 project(s)` after each build.
 - Diagnostics: `net_aspire:roslyn_log=1` sets `RoslynCommandLineLogFile` so the compiler-server client (Csc task) and the
   servers write timestamped per-request logs (`server.<pid>.log`) to `<drive>\hobl_bin\net_aspire_roslynlog`; they are copied to
   `hobl_data\roslynlog` after each build (the servers keep them open, which HOBL's upload cannot read). About 27 MB per build;
