@@ -9,6 +9,15 @@ source (tag `v17.0.0`). It restores, cleans, then performs a no-restore rebuild 
 - winget: .NET SDK 11.0.100, .NET SDK 10, Git
 - Clones `dotnet/aspire` @ `v17.0.0` to `<drive>\aspire_v17` (separate from the v9.4.2 checkout in `<drive>\aspire`)
 
+## Choose the build drive (e.g. NTFS vs ReFS)
+
+Set `net_aspire:workload_drive=E:` (also accepts `E`, `e:` and `E:\`).
+The checkout moves to `E:\aspire_v17`; NuGet packages, HTTP cache and TEMP move to `E:\aspire_cache`.
+The .NET SDK stays in its system install location. Each phase logs the filesystem and Dev Drive status.
+HOBL scripts, logs and results stay on the original drive; build timing is unchanged.
+Prep is tracked per drive (`net_aspire17_E`). An empty value or the HOBL script drive
+keeps the existing paths, caches and `net_aspire17` prep marker. macOS is unchanged.
+
 ## Run it standalone (Windows)
 
 ```powershell
@@ -36,3 +45,86 @@ dotnet build Aspire.slnx --no-restore
   the NuGet global-packages folder and the dotnet install from Microsoft Defender in each
   run, and removes them right after the timed build (teardown removes any left by an
   interrupted run). Requires an elevated session; paths already excluded are left unchanged.
+  `defender_exclusion=2` also adds process exclusions for the active SDK's build processes
+  (`dotnet.exe`, `MSBuild.exe`, `Roslyn\bincore\VBCSCompiler.exe` and `csc.exe`).
+- Experiment: `net_aspire:vbcs_shards=N` spreads compilations over N compiler servers instead of one.
+  `net_aspire_resources\vbcs_shards.targets` is imported into every project through
+  `CustomAfterMicrosoftCommonTargets` and sets `SharedCompilationId` (the compiler server pipe name) from a
+  stable hash of the project name, so each shard runs its own VBCSCompiler process. The run log records how
+  many VBCSCompiler processes exist after each build. Leftover shard servers are stopped whenever the build
+  servers are restarted. No re-prep needed.
+- Experiment: `net_aspire:vbcs_patch=1|2` swaps in a patched SDK 11.0.100 compiler server whose
+  `BuildRequest.ReadAsync` reads the whole request before parsing it (see `net_aspire_resources\vbcs_patch\README.md`):
+  `1` reads into `new byte[length]`, `2` into a buffer rented from `ArrayPool<byte>.Shared`; `3` is the control, the same
+  sources and build without the fix (the patched files are IL-only rebuilds while the SDK's own is ReadyToRun, so
+  `3` vs `2` isolates the fix). Rows can switch between the variants directly; the SDK's original file is restored by
+  the next run without the option and by teardown.
+- Experiment: `net_aspire:cpu_bench=1` (and `mac_net_aspire:cpu_bench=1` on macOS) runs
+  `net_aspire_resources\cpu_bench\CpuBench.dll` in each loop instead of clean/restore/build: the same IL on both
+  platforms, run by the SDK's own .NET runtime. Its integer, floating-point, allocation, dictionary and in-memory
+  Roslyn compilation kernels run on 1 thread, half and all logical CPUs, and print `CPUBENCH ...` lines to the run log
+  (source: DevHeavyOpt `tools/dut/cpu-bench`).
+- Experiment: `net_aspire:oss_bench=orleans,jellyfin` builds open-source repositories instead of Aspire, to check
+  whether the patched compiler server also helps other projects. `net_aspire_resources\oss_bench\Invoke-OssBench.ps1`
+  makes one private copy of the active SDK under `<drive>\hobl_bin\oss_bench\sdk\bench` (the system install is not
+  modified), shallow-clones the pinned commits from `oss_bench\repos.json`, points their `global.json` at that SDK and
+  restores once (falling back to Microsoft's nuget.org mirror if api.nuget.org is unreachable). Per repository it builds
+  once untimed (burn-in), then runs blocks `A,B,B,A`: each block stops the copy's compiler server, switches its
+  `VBCSCompiler.dll`, builds once as warm-up and `oss_bench_per_block` (default 2) times measured, each build being
+  `dotnet clean` + timed `dotnet build --no-restore`; MSBuild nodes stay warm. `oss_bench_variants=A:B` (default
+  `orig:pooled`) picks the servers: `orig` (the SDK's own) or a `vbcs_patch` variant (`buffered`, `pooled`, `rebuilt`),
+  e.g. `rebuilt:pooled` to measure the fix alone. (Two SDK
+  copies side by side are not used: SDK 11 MSBuild nodes are `MSBuild.exe` processes found by name, so the two copies'
+  hosts probe each other's nodes and one copy keeps starting cold nodes.) The row runs once (`loops` is ignored);
+  per-build results are in `hobl_data\oss_bench\<run>.ndjson`, per-repo means in the metrics CSV (`<repo>_orig`,
+  `<repo>_pooled`). Clones, the SDK copy and build outputs stay in `hobl_bin\oss_bench` for later rows (source:
+  DevHeavyOpt `tools/oss-bench`).
+- Experiment: `net_aspire:codegen_release=1` compiles the repo's build-time code generators optimized and without DEBUG, as in a
+  Release build: ConfigurationSchemaGenerator (`CoreGenerateConfigurationSchema`, 70 `dotnet exec` per build) and
+  Aspire.Hosting.Native.CodeGeneration (`GenerateNativeCSharpClient`, `GenerateNativeAts`, `GenerateProviderContract`), plus the
+  projects whose code they load (Native.Core, Ats.Abstractions, CodeGeneration.TypeScript, TypeSystem).
+  `net_aspire_resources\codegen_release.targets` is imported through `CustomAfterDirectoryBuildTargets` (after Directory.Build.targets and
+  Arcade) and sets `Optimize=true` and `DisableImplicitConfigurationDefines=true`. The output paths stay in `Debug`, so the build does the same work.
+  Evidence: `Code generators compiled optimized: 6 project(s)` after each build.
+- Diagnostics: `net_aspire:roslyn_log=1` sets `RoslynCommandLineLogFile` so the compiler-server client (Csc task) and the
+  servers write timestamped per-request logs (`server.<pid>.log`) to `<drive>\hobl_bin\net_aspire_roslynlog`; they are copied to
+  `hobl_data\roslynlog` after each build (the servers keep them open, which HOBL's upload cannot read). About 27 MB per build;
+  parse with DevHeavyOpt `tools/analysis/roslyn/server-log/parse_server_log.py`. Not for timing rows.
+- `net_aspire:skip_playwright_browser_install=1` adds `-p:InstallBrowsersForPlaywright=false` to
+  the timed build, matching microsoft/aspire#22815. The default `0` keeps the Aspire v17.0.0
+  local Windows behavior, which runs the Playwright browser installer after build. No re-prep needed.
+- Experiment: `net_aspire:max_cpu_count=N` (and `mac_net_aspire:max_cpu_count=N` on macOS) adds
+  `-maxcpucount:N` to the timed build to limit MSBuild worker nodes. The default `0` keeps the
+  MSBuild default of one node per logical CPU. No re-prep needed.
+- Experiment: `net_aspire:vbcs_priority=belownormal` and/or `net_aspire:msbuild_priority=abovenormal` change process
+  priority classes for the timed build, to test whether MSBuild's scheduling and IPC threads queue behind compiler
+  threads. A watcher thread in the run script polls the process list every 50 ms (`EnumProcesses`, about 1-2 ms per
+  poll) and sets each new matching process of the active dotnet install once: `VBCSCompiler.exe`, resp. every
+  `MSBuild.exe` plus the `dotnet build` process. In SDK 11 `dotnet build` hands the build to the MSBuild server
+  (`MSBuild.exe /nodemode:8`, the scheduler and in-proc node 1), which starts the worker nodes (`MSBuild.exe
+  /nodemode:1`); the `dotnet` process is then only its client (it runs the scheduler only if the server is off). The
+  watcher is needed because an above-normal priority class is not inherited by child processes. The run log shows one
+  line per rule, e.g. `-- Process priority: VBCSCompiler -> BelowNormal for 5 process(es) (PIDs ...; 0 already
+  BelowNormal); after build 1 still running, 1 of them at BelowNormal`. MSBuild keeps only Normal or BelowNormal worker
+  nodes for reuse, so with `msbuild_priority=abovenormal` the worker nodes exit after every build and each loop starts new
+  ones (only the MSBuild server is reused); `vbcs_priority=belownormal` gives MSBuild the same lead over the compiler and
+  keeps node reuse. `vbcs_priority=abovenormal` does the opposite: compilations, often on the critical path, are not
+  preempted by other build work (belownormal made the N1X build about 5 s slower). Without the options, processes left
+  changed by an earlier run are reset to Normal at run start (logged only if there were any). No re-prep needed.
+- Experiment: `net_aspire:csc_yield=2` lets the C# compile task yield its MSBuild node while the compiler server
+  compiles, so the node can build other projects meanwhile. SDK 11 defines `$(YieldDuringToolExecution)=true` but no
+  task passes it. `csc_yield=1` only adds `YieldDuringToolExecution="true"` to the `<Csc>` task in the active SDK's
+  `Roslyn\Microsoft.CSharp.Core.targets`; that has no effect with the compiler server, because `ToolTask` yields only
+  while it waits for a tool process it started, and `ManagedCompiler.ExecuteTool` sends the compilation to VBCSCompiler
+  without one (only csc.exe fallbacks yield). `csc_yield=2` puts the same attribute on `HoblYieldingCsc`
+  (`net_aspire_resources\csc_yield`: source, project and the DLL built against SDK 11.0.100), a `Csc` subclass that
+  yields around its whole `ExecuteTool` and pins its `TaskEnvironment` (project directory and environment) meanwhile,
+  because the requests that MSBuild runs on the yielded node change the process-wide current directory. The run script
+  backs up the targets file to `hobl_bin` (`net_aspire_csc_yield.txt` records the path and original SHA256), patches it
+  (for `2` also adding a `UsingTask` and copying `HoblYieldingCsc.dll` next to it) and restarts the build servers
+  whenever the file changes, since MSBuild caches imported targets. The next run without the option and teardown
+  restore the original (hash-checked) and remove the DLL; every run logs the file's state and SHA256. MSBuild stops
+  scheduling new requests once executing plus yielded requests reach the node count + 2; `MSBUILDSCHEDULINGUNLIMITED=1`
+  or `MSBUILDNODELIMITOFFSET=N` in `build_env` raise that limit. No re-prep needed.
+- `net_aspire:build_env=MSBUILDNOINPROCNODE=1` (no code change) disables the in-proc node 1, so that no project builds
+  in the MSBuild server process, which then only schedules; checked with SDK 11 (all tasks run on worker nodes 2..N+1).

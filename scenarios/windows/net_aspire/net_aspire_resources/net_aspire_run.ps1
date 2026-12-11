@@ -4,8 +4,37 @@
 param(
     [string]$logFile = "",
     [string]$startTime = (Get-Date).ToString("o"),
+    [string]$WorkloadDrive = "",
     [switch]$binlog,
-    [switch]$defenderExclusion
+    [switch]$defenderExclusion,
+    [switch]$defenderProcessExclusion,
+    [int]$vbcsShards = 0,
+    [switch]$skipPlaywrightBrowserInstall,
+    [int]$maxCpuCount = 0,
+    [string]$buildEnv = "",
+    [ValidateSet("", "perf", "pcore")]
+    [string]$powerPolicy = "",
+    [switch]$shutdownBuildServers,
+    [switch]$vbcsPatch,
+    [ValidateSet("buffered", "pooled", "rebuilt")]
+    [string]$vbcsPatchVariant = "buffered",
+    # Priority classes set during the timed build: VBCSCompiler (compiler server), MSBuild (MSBuild server, worker nodes
+    # and the dotnet build process). Empty = unchanged.
+    [ValidateSet("", "Idle", "BelowNormal", "Normal", "AboveNormal", "High")]
+    [string]$vbcsPriority = "",
+    [ValidateSet("", "Idle", "BelowNormal", "Normal", "AboveNormal", "High")]
+    [string]$msbuildPriority = "",
+    # Csc yields its MSBuild node while compiling: attribute (stock Csc task) or task (HoblYieldingCsc). Empty = SDK original.
+    [ValidateSet("", "attribute", "task")]
+    [string]$cscYield = "",
+    [switch]$roslynLog,
+    [switch]$codegenRelease,
+    [switch]$cpuBench,
+    [string]$ossBench = "",
+    [int]$ossBenchPerBlock = 2,
+    # <A>:<B> compiler servers for -ossBench: orig (the SDK's own) or a vbcs_patch variant (buffered, pooled, rebuilt).
+    [ValidatePattern('^(orig|buffered|pooled|rebuilt):(orig|buffered|pooled|rebuilt)$')]
+    [string]$ossBenchVariants = "orig:pooled"
 )
 
 # Require PowerShell > 7
@@ -77,7 +106,6 @@ if (-not (Test-Path "$scriptDrive\hobl_bin")) {
 if (-not $logFile) { $logFile = "$scriptDrive\hobl_data\net_aspire_run.log" }
 $metricsFile = "$scriptDrive\hobl_data\net_aspire_results.csv"
 $traceFile = "$scriptDrive\hobl_data\net_aspire_results.trace"
-$aspireDir = "$scriptDrive\aspire_v17"
 
 # Ensure log directory exists
 $logDir = Split-Path $logFile -Parent
@@ -100,21 +128,26 @@ function check {
     if ($code -ne 0) {
         " ERROR - Last command failed." | log
         removeDefenderExclusions
+        restorePowerSettings
         Exit 1
     }
 }
 
 # Defender exclusions added by -defenderExclusion are recorded here so they can still be
 # removed if a run is interrupted (the next run and the teardown script also check it).
+# One entry per line: a path exclusion, or "process<TAB><image path>" for a process exclusion.
 $defenderExclusionStateFile = "$scriptDrive\hobl_bin\net_aspire_defender_exclusions.txt"
 
 function removeDefenderExclusions {
     if (-not (Test-Path $defenderExclusionStateFile)) { return }
-    $paths = @(Get-Content $defenderExclusionStateFile | Where-Object { $_ })
-    if ($paths.Count -gt 0) {
-        "-- Removing Defender exclusions added by net_aspire: $($paths -join '; ')" | log
+    $entries = @(Get-Content $defenderExclusionStateFile | Where-Object { $_ })
+    $paths = @($entries | Where-Object { $_ -notmatch "^process`t" })
+    $processes = @($entries | Where-Object { $_ -match "^process`t" } | ForEach-Object { ($_ -split "`t", 2)[1] })
+    if ($entries.Count -gt 0) {
+        "-- Removing Defender exclusions added by net_aspire: $(($paths + $processes) -join '; ')" | log
         try {
-            Remove-MpPreference -ExclusionPath $paths -ErrorAction Stop
+            if ($paths.Count -gt 0) { Remove-MpPreference -ExclusionPath $paths -ErrorAction Stop }
+            if ($processes.Count -gt 0) { Remove-MpPreference -ExclusionProcess $processes -ErrorAction Stop }
         } catch {
             " ERROR - Failed to remove Defender exclusions: $($_.Exception.Message)" | log
             return
@@ -124,7 +157,7 @@ function removeDefenderExclusions {
 }
 
 function addDefenderExclusions {
-    param([string[]]$paths)
+    param([string[]]$paths, [string[]]$processes = @())
     $principal = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
     if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
         " ERROR - -defenderExclusion requires an elevated (administrator) session." | log
@@ -132,21 +165,26 @@ function addDefenderExclusions {
     }
     try {
         $status = Get-MpComputerStatus -ErrorAction Stop
-        $existing = @((Get-MpPreference -ErrorAction Stop).ExclusionPath | Where-Object { $_ } | ForEach-Object { $_.TrimEnd('\') })
+        $preference = Get-MpPreference -ErrorAction Stop
+        $existing = @($preference.ExclusionPath | Where-Object { $_ } | ForEach-Object { $_.TrimEnd('\') })
+        $existingProcesses = @($preference.ExclusionProcess | Where-Object { $_ })
     } catch {
         " ERROR - Microsoft Defender is not available: $($_.Exception.Message)" | log
         Exit 1
     }
     "-- Defender: AMRunningMode=$($status.AMRunningMode), RealTimeProtectionEnabled=$($status.RealTimeProtectionEnabled), IsTamperProtected=$($status.IsTamperProtected)" | log
 
-    # Only add (and later remove) paths that are not already excluded, so existing lab exclusions are preserved.
+    # Only add (and later remove) exclusions that do not exist yet, so existing lab exclusions are preserved.
     $paths | Where-Object { $existing -contains $_ } | ForEach-Object { "   Already excluded, left unchanged: $_" | log }
+    $processes | Where-Object { $existingProcesses -contains $_ } | ForEach-Object { "   Process already excluded, left unchanged: $_" | log }
     $toAdd = @($paths | Where-Object { $existing -notcontains $_ })
-    if ($toAdd.Count -gt 0) {
+    $processesToAdd = @($processes | Where-Object { $existingProcesses -notcontains $_ })
+    if ($toAdd.Count + $processesToAdd.Count -gt 0) {
         # Record before adding so an interrupted run can still be cleaned up.
-        Set-Content -Path $defenderExclusionStateFile -Value $toAdd -Encoding utf8
+        Set-Content -Path $defenderExclusionStateFile -Value (@($toAdd) + @($processesToAdd | ForEach-Object { "process`t$_" })) -Encoding utf8
         try {
-            Add-MpPreference -ExclusionPath $toAdd -ErrorAction Stop
+            if ($toAdd.Count -gt 0) { Add-MpPreference -ExclusionPath $toAdd -ErrorAction Stop }
+            if ($processesToAdd.Count -gt 0) { Add-MpPreference -ExclusionProcess $processesToAdd -ErrorAction Stop }
         } catch {
             " ERROR - Failed to add Defender exclusions: $($_.Exception.Message)" | log
             removeDefenderExclusions
@@ -154,21 +192,593 @@ function addDefenderExclusions {
         }
     }
 
-    $effective = @((Get-MpPreference).ExclusionPath | Where-Object { $_ } | ForEach-Object { $_.TrimEnd('\') })
-    $missing = @($paths | Where-Object { $effective -notcontains $_ })
+    $preference = Get-MpPreference
+    $effective = @($preference.ExclusionPath | Where-Object { $_ } | ForEach-Object { $_.TrimEnd('\') })
+    $effectiveProcesses = @($preference.ExclusionProcess | Where-Object { $_ })
+    $missing = @($paths | Where-Object { $effective -notcontains $_ }) + @($processes | Where-Object { $effectiveProcesses -notcontains $_ })
     if ($missing.Count -gt 0) {
         " ERROR - Defender exclusions not in effect (blocked by policy?): $($missing -join '; ')" | log
         removeDefenderExclusions
         Exit 1
     }
     "-- Defender exclusions in effect: $($paths -join '; ')" | log
+    if ($processes.Count -gt 0) { "-- Defender process exclusions in effect: $($processes -join '; ')" | log }
+}
+
+# Processor power settings changed by -powerPolicy are recorded here ("<scheme> <alias> <original AC index>")
+# so they can be restored if a run is interrupted (the next run and the teardown script also check it).
+$powerStateFile = "$scriptDrive\hobl_bin\net_aspire_power_settings.txt"
+$powerSchemes = @("SCHEME_CURRENT", "OVERLAY_SCHEME_CURRENT")
+$powerAliases = @("PERFEPP", "PERFEPP1", "PROCTHROTTLEMIN", "PROCTHROTTLEMIN1", "PROCTHROTTLEMAX", "PROCTHROTTLEMAX1",
+    "CPMINCORES", "CPMINCORES1", "SCHEDPOLICY", "SHORTSCHEDPOLICY", "HETEROPOLICY", "PERFBOOSTMODE")
+
+# Returns the AC index of a processor power setting, or $null if the scheme does not define it.
+function getPowerAcIndex {
+    param([string]$scheme, [string]$alias)
+    $match = powercfg /qh $scheme SUB_PROCESSOR $alias 2>$null | Select-String -Pattern 'Current AC Power Setting Index:\s*0x([0-9a-fA-F]+)' | Select-Object -First 1
+    if ($match) { return [convert]::ToInt32($match.Matches[0].Groups[1].Value, 16) }
+    return $null
+}
+
+function logPowerSettings {
+    param([string]$label)
+    foreach ($scheme in $powerSchemes) {
+        $values = foreach ($alias in $powerAliases) {
+            $v = getPowerAcIndex $scheme $alias
+            "$alias=$(if ($null -eq $v) { 'n/a' } else { $v })"
+        }
+        "-- Processor power settings ($label, $scheme, AC): $($values -join ' ')" | log
+    }
+}
+
+function restorePowerSettings {
+    if (-not (Test-Path $powerStateFile)) { return }
+    "-- Restoring processor power settings changed by net_aspire" | log
+    $failed = $false
+    foreach ($line in @(Get-Content $powerStateFile | Where-Object { $_ })) {
+        $scheme, $alias, $value = $line -split '\s+'
+        powercfg /setacvalueindex $scheme SUB_PROCESSOR $alias $value 2>&1 | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            " ERROR - Failed to restore processor power setting $scheme $alias=$value" | log
+            $failed = $true
+        }
+    }
+    powercfg /setactive SCHEME_CURRENT 2>&1 | Out-Null
+    if (-not $failed) { Remove-Item $powerStateFile -Force }
+}
+
+function applyPowerPolicy {
+    param([string]$policy)
+    $targets = [ordered]@{ PERFEPP = 0; PERFEPP1 = 0; PROCTHROTTLEMIN = 100; PROCTHROTTLEMIN1 = 100; CPMINCORES = 100; CPMINCORES1 = 100 }
+    if ($policy -eq "pcore") {
+        # Heterogeneous scheduling policy 1 = performant processors only.
+        $targets.SCHEDPOLICY = 1
+        $targets.SHORTSCHEDPOLICY = 1
+    }
+    $changes = @()
+    foreach ($scheme in $powerSchemes) {
+        foreach ($alias in $targets.Keys) {
+            $original = getPowerAcIndex $scheme $alias
+            if ($null -eq $original) {
+                if ($scheme -eq "SCHEME_CURRENT") {
+                    " ERROR - Processor power setting $alias is not available on this device." | log
+                    Exit 1
+                }
+                # The overlay does not define this setting, so the active scheme's value applies.
+                continue
+            }
+            $changes += [pscustomobject]@{ Scheme = $scheme; Alias = $alias; Original = $original; Value = $targets[$alias] }
+        }
+    }
+    # Record before changing so an interrupted run can still be restored.
+    Set-Content -Path $powerStateFile -Value ($changes | ForEach-Object { "$($_.Scheme) $($_.Alias) $($_.Original)" }) -Encoding utf8
+    foreach ($c in $changes) {
+        powercfg /setacvalueindex $c.Scheme SUB_PROCESSOR $c.Alias $c.Value 2>&1 | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            " ERROR - Failed to set processor power setting $($c.Scheme) $($c.Alias)=$($c.Value)" | log
+            restorePowerSettings
+            Exit 1
+        }
+    }
+    powercfg /setactive SCHEME_CURRENT 2>&1 | Out-Null
+    logPowerSettings "power_policy=$policy applied"
+    $notApplied = @($changes | Where-Object { (getPowerAcIndex $_.Scheme $_.Alias) -ne $_.Value })
+    if ($notApplied.Count -gt 0) {
+        " ERROR - Processor power settings not in effect: $(($notApplied | ForEach-Object { "$($_.Scheme) $($_.Alias)" }) -join ', ')" | log
+        restorePowerSettings
+        Exit 1
+    }
+}
+
+# The SDK's VBCSCompiler.dll replaced by -vbcsPatch is backed up here, and "<target>`t<original sha256>" is recorded in
+# the state file so it can be restored by the next run without -vbcsPatch or by the teardown script.
+$vbcsStateFile = "$scriptDrive\hobl_bin\net_aspire_vbcs_patch.txt"
+$vbcsBackupFile = "$scriptDrive\hobl_bin\net_aspire_vbcs_original.dll"
+# buffered = the request is read into new byte[length]; pooled = the same with a buffer rented from ArrayPool<byte>.Shared;
+# rebuilt = control: the same sources and build without the fix (IL-only like the others; the SDK's original is ReadyToRun).
+$vbcsPatchFiles = @{ buffered = 'VBCSCompiler.dll'; pooled = 'VBCSCompiler.pooled.dll'; rebuilt = 'VBCSCompiler.rebuilt.dll' }
+$vbcsPatchFile = "$PSScriptRoot\vbcs_patch\$($vbcsPatchFiles[$vbcsPatchVariant])"
+$vbcsPatchRoslynVersion = "5.12.0-1.26529.118+297acf930fb0f5c07fd4e51d78e521b4ad2e5d1f"
+
+function stopCompilerServers {
+    # dotnet build-server shutdown only reaches the compiler server on the default pipe name; servers started for
+    # -vbcsShards pipe names keep running (and keep VBCSCompiler.dll open), so stop any that are left.
+    dotnet build-server shutdown 2>&1 | Out-Null
+    $servers = @(Get-Process -Name VBCSCompiler -ErrorAction SilentlyContinue)
+    if ($servers.Count -gt 0) {
+        "   Stopping $($servers.Count) remaining VBCSCompiler process(es)" | log
+        $servers | Stop-Process -Force -ErrorAction SilentlyContinue
+        $servers | ForEach-Object { $_.WaitForExit(10000) | Out-Null }
+    }
+}
+
+function restoreVbcs {
+    if (-not (Test-Path $vbcsStateFile)) { return }
+    $target, $originalHash = (Get-Content $vbcsStateFile -Raw).Trim() -split "`t"
+    "-- Restoring the SDK's original VBCSCompiler.dll: $target" | log
+    stopCompilerServers
+    try {
+        Copy-Item $vbcsBackupFile $target -Force -ErrorAction Stop
+    } catch {
+        " ERROR - Failed to restore $target : $($_.Exception.Message)" | log
+        return
+    }
+    if ((Get-FileHash $target -Algorithm SHA256).Hash -ne $originalHash) {
+        " ERROR - Restored VBCSCompiler.dll does not match the original hash: $target" | log
+        return
+    }
+    Remove-Item $vbcsStateFile, $vbcsBackupFile -Force
+}
+
+function applyVbcsPatch {
+    param([string]$roslynDir)
+    $target = Join-Path $roslynDir "VBCSCompiler.dll"
+    if (-not (Test-Path $vbcsPatchFile)) {
+        " ERROR - Patched VBCSCompiler.dll not found: $vbcsPatchFile" | log
+        Exit 1
+    }
+    if (-not (Test-Path $target)) {
+        " ERROR - VBCSCompiler.dll not found in the SDK: $target" | log
+        Exit 1
+    }
+    $patchHash = (Get-FileHash $vbcsPatchFile -Algorithm SHA256).Hash
+    if ((Get-FileHash $target -Algorithm SHA256).Hash -eq $patchHash) { return }
+    if (Test-Path $vbcsStateFile) {
+        # Another patch variant is in place and the SDK's original is already backed up: only swap the variant.
+        $recordedTarget = ((Get-Content $vbcsStateFile -Raw).Trim() -split "`t")[0]
+        if ($recordedTarget -ne $target) {
+            " ERROR - A patched VBCSCompiler.dll is recorded for another SDK: $recordedTarget" | log
+            Exit 1
+        }
+        "-- Switching patched VBCSCompiler.dll to the $vbcsPatchVariant variant: $target" | log
+        stopCompilerServers
+        try {
+            Copy-Item $vbcsPatchFile $target -Force -ErrorAction Stop
+        } catch {
+            " ERROR - Failed to apply patched VBCSCompiler.dll: $($_.Exception.Message)" | log
+            restoreVbcs
+            Exit 1
+        }
+        return
+    }
+    $version = [Diagnostics.FileVersionInfo]::GetVersionInfo($target).ProductVersion
+    if ($version -ne $vbcsPatchRoslynVersion) {
+        " ERROR - -vbcsPatch only matches Roslyn $vbcsPatchRoslynVersion (SDK 11.0.100); found $version at $target" | log
+        Exit 1
+    }
+    "-- Applying patched VBCSCompiler.dll ($vbcsPatchVariant) to $target" | log
+    stopCompilerServers
+    # Record before replacing so an interrupted run can still be restored.
+    Copy-Item $target $vbcsBackupFile -Force
+    Set-Content -Path $vbcsStateFile -Value "$target`t$((Get-FileHash $target -Algorithm SHA256).Hash)" -Encoding utf8 -NoNewline
+    try {
+        Copy-Item $vbcsPatchFile $target -Force -ErrorAction Stop
+    } catch {
+        " ERROR - Failed to apply patched VBCSCompiler.dll: $($_.Exception.Message)" | log
+        restoreVbcs
+        Exit 1
+    }
+}
+
+function shutdownBuildServers {
+    # The MSBuild server, MSBuild nodes and VBCSCompiler outlive a build (and MSBuild keeps imported targets cached).
+    dotnet build-server shutdown 2>&1 | ForEach-Object { "   $_" | log }
+    stopCompilerServers
+}
+
+# -cscYield patches the CoreCompile target in the SDK's Roslyn\Microsoft.CSharp.Core.targets so that the Csc task yields its
+# MSBuild node while compiling and the node can build other projects meanwhile. SDK 11 defines
+# $(YieldDuringToolExecution)=true in Microsoft.Common.CurrentVersion.targets, but no task passes it.
+#   attribute: YieldDuringToolExecution="true" on the Csc task. ToolTask only yields while it waits for a tool process that
+#              it started (HandleToolNotifications), so this yields for csc.exe fallback processes but not while a
+#              compilation runs in the compiler server (VBCSCompiler), i.e. normally never.
+#   task:      the same attribute on HoblYieldingCsc (csc_yield\HoblYieldingCsc.dll, copied next to the targets file), a Csc
+#              subclass that yields around its whole ExecuteTool, including the compiler server request.
+# The original file is backed up here, and "<target>`t<original sha256>" is recorded in the state file so it can be
+# restored by the next run without -cscYield or by the teardown script.
+$cscYieldStateFile = "$scriptDrive\hobl_bin\net_aspire_csc_yield.txt"
+$cscYieldBackupFile = "$scriptDrive\hobl_bin\net_aspire_csc_yield_original.targets"
+$cscYieldTaskFile = "$PSScriptRoot\csc_yield\HoblYieldingCsc.dll"
+
+# Returns the targets text patched for mode "attribute" or "task"; throws unless it has exactly one <Csc> task.
+function getCscYieldTargets {
+    param([string]$text, [string]$mode)
+    $cscTasks = [regex]::Matches($text, '<Csc\b').Count
+    if ($cscTasks -ne 1) { throw "expected exactly one <Csc> task, found $cscTasks" }
+    if ($text -match 'YieldDuringToolExecution|HoblYieldingCsc') { throw "it already contains YieldDuringToolExecution or HoblYieldingCsc" }
+    if ($mode -eq "attribute") {
+        return ([regex]'<Csc\b').Replace($text, '<Csc YieldDuringToolExecution="true"', 1)
+    }
+    $import = '<Import Project="Microsoft.Managed.Core.targets"/>'
+    $at = $text.IndexOf($import)
+    if ($at -lt 0 -or $text.IndexOf($import, $at + 1) -ge 0 -or [regex]::Matches($text, '</Csc>').Count -ne 1) {
+        throw "expected one $import and one </Csc>"
+    }
+    $newline = if ($text.Contains("`r`n")) { "`r`n" } else { "`n" }
+    $text = $text.Insert($at + $import.Length, "$newline  <UsingTask TaskName=`"Hobl.NetAspire.HoblYieldingCsc`" AssemblyFile=`"`$(MSBuildThisFileDirectory)HoblYieldingCsc.dll`" />")
+    $text = ([regex]'<Csc\b').Replace($text, '<HoblYieldingCsc YieldDuringToolExecution="true"', 1)
+    return $text.Replace('</Csc>', '</HoblYieldingCsc>')
+}
+
+# Returns the -cscYield mode in effect: "" (no patch), "attribute", "task", or "unknown" (changed in another way).
+function getCscYieldMode {
+    param([string]$target)
+    $text = Get-Content $target -Raw
+    $csc = [regex]::Matches($text, '<Csc\b').Count
+    $yieldingCsc = [regex]::Matches($text, '<HoblYieldingCsc\b').Count
+    $attribute = [regex]::Matches($text, 'YieldDuringToolExecution').Count
+    $usingTask = [regex]::Matches($text, '<UsingTask TaskName="Hobl.NetAspire.HoblYieldingCsc"').Count
+    if ($csc -eq 1 -and $yieldingCsc + $attribute + $usingTask -eq 0) { return "" }
+    if ($csc -eq 1 -and $attribute -eq 1 -and $yieldingCsc + $usingTask -eq 0 -and $text.Contains('<Csc YieldDuringToolExecution="true"')) { return "attribute" }
+    if ($csc -eq 0 -and $yieldingCsc -eq 1 -and $attribute -eq 1 -and $usingTask -eq 1 -and $text.Contains('<HoblYieldingCsc YieldDuringToolExecution="true"')) { return "task" }
+    return "unknown"
+}
+
+function restoreCscYield {
+    if (-not (Test-Path $cscYieldStateFile)) { return }
+    $target, $originalHash = (Get-Content $cscYieldStateFile -Raw).Trim() -split "`t"
+    "-- Restoring the SDK's original Microsoft.CSharp.Core.targets (restarting build servers): $target" | log
+    shutdownBuildServers
+    try {
+        Copy-Item $cscYieldBackupFile $target -Force -ErrorAction Stop
+    } catch {
+        " ERROR - Failed to restore $target : $($_.Exception.Message)" | log
+        return
+    }
+    if ((Get-FileHash $target -Algorithm SHA256).Hash -ne $originalHash) {
+        " ERROR - Restored Microsoft.CSharp.Core.targets does not match the original hash: $target" | log
+        return
+    }
+    $taskDll = Join-Path (Split-Path $target -Parent) "HoblYieldingCsc.dll"
+    for ($i = 0; Test-Path $taskDll; $i++) {
+        # MSBuild processes that loaded it may still be exiting.
+        try {
+            Remove-Item $taskDll -Force -ErrorAction Stop
+        } catch {
+            if ($i -ge 20) {
+                " ERROR - Failed to remove $taskDll : $($_.Exception.Message)" | log
+                return
+            }
+            Start-Sleep -Milliseconds 500
+        }
+    }
+    Remove-Item $cscYieldStateFile, $cscYieldBackupFile -Force
+}
+
+function applyCscYield {
+    param([string]$target, [string]$mode)
+    if (-not (Test-Path $target)) {
+        " ERROR - Microsoft.CSharp.Core.targets not found in the SDK: $target" | log
+        Exit 1
+    }
+    $taskDll = Join-Path (Split-Path $target -Parent) "HoblYieldingCsc.dll"
+    if ($mode -eq "task" -and -not (Test-Path $cscYieldTaskFile)) {
+        " ERROR - HoblYieldingCsc.dll not found: $cscYieldTaskFile" | log
+        Exit 1
+    }
+    if (Test-Path $cscYieldStateFile) {
+        $recordedTarget, $originalHash = (Get-Content $cscYieldStateFile -Raw).Trim() -split "`t"
+        $current = if ($recordedTarget -eq $target) { getCscYieldMode $target } else { "other SDK" }
+        if ($current -eq $mode -and ($mode -ne "task" -or ((Test-Path $taskDll) -and
+                (Get-FileHash $taskDll -Algorithm SHA256).Hash -eq (Get-FileHash $cscYieldTaskFile -Algorithm SHA256).Hash))) {
+            # Patched by an earlier loop, which restarted the build servers.
+            return
+        }
+        if ($current -in "other SDK", "attribute", "task") {
+            # Patched for another SDK or mode: put the original back first.
+            restoreCscYield
+        } elseif ((Get-FileHash $target -Algorithm SHA256).Hash -eq $originalHash) {
+            # The original was put back outside of net_aspire: patch it again.
+            Remove-Item $cscYieldStateFile, $cscYieldBackupFile -Force
+        } else {
+            " ERROR - $target changed since net_aspire patched it (SDK repaired or updated?); not restoring the stale backup $cscYieldBackupFile" | log
+            Exit 1
+        }
+        if (Test-Path $cscYieldStateFile) {
+            " ERROR - Could not restore the Microsoft.CSharp.Core.targets recorded in $cscYieldStateFile" | log
+            Exit 1
+        }
+    }
+    try {
+        $patched = getCscYieldTargets ([IO.File]::ReadAllText($target)) $mode
+    } catch {
+        " ERROR - -cscYield cannot patch $target : $($_.Exception.Message)" | log
+        Exit 1
+    }
+    "-- Patching the Csc task to yield its MSBuild node while compiling ($mode, restarting build servers): $target" | log
+    shutdownBuildServers
+    # Record before patching so an interrupted run can still be restored.
+    try {
+        Copy-Item $target $cscYieldBackupFile -Force -ErrorAction Stop
+    } catch {
+        " ERROR - Failed to back up $target : $($_.Exception.Message)" | log
+        Exit 1
+    }
+    Set-Content -Path $cscYieldStateFile -Value "$target`t$((Get-FileHash $target -Algorithm SHA256).Hash)" -Encoding utf8 -NoNewline
+    try {
+        if ($mode -eq "task") {
+            Copy-Item $cscYieldTaskFile $taskDll -Force -ErrorAction Stop
+        }
+        $bytes = [IO.File]::ReadAllBytes($target)
+        $bom = $bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF
+        [IO.File]::WriteAllText($target, $patched, [Text.UTF8Encoding]::new($bom))
+        $xml = [xml](Get-Content $target -Raw)
+        $taskName = if ($mode -eq "task") { "HoblYieldingCsc" } else { "Csc" }
+        $tasks = @($xml.GetElementsByTagName($taskName))
+        if ($tasks.Count -ne 1 -or $tasks[0].GetAttribute('YieldDuringToolExecution') -ne 'true' -or (getCscYieldMode $target) -ne $mode) {
+            throw "the patched file has no <$taskName YieldDuringToolExecution=`"true`"> task"
+        }
+    } catch {
+        " ERROR - Failed to patch $target : $($_.Exception.Message)" | log
+        restoreCscYield
+        Exit 1
+    }
+}
+
+# -vbcsPriority / -msbuildPriority: while the timed build runs, a background thread polls the process list every 50 ms
+# (EnumProcesses plus a look at new PIDs only: 1-2 ms per poll during a build, where one Get-Process call costs over 10 ms)
+# and sets the priority class of each new matching process once. A priority class above Normal is not inherited by child
+# processes, so the worker nodes that a raised MSBuild server starts are handled one by one. Only executables under the
+# active dotnet install are matched.
+function addPriorityWatcherType {
+    if ('HoblPriorityWatcher' -as [type]) { return }
+    Add-Type -ErrorAction Stop -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+
+public sealed class HoblPriorityWatcher
+{
+    public sealed class Rule { public string Label, ImageName, Priority; public int ParentPid; }
+    public sealed class Change { public string Label, Before, Error; public int Pid; }
+
+    const int PROCESS_SET_INFORMATION = 0x0200, PROCESS_QUERY_LIMITED_INFORMATION = 0x1000, STILL_ACTIVE = 259;
+    [DllImport("psapi.dll")] static extern bool EnumProcesses([Out] int[] ids, int size, out int needed);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr OpenProcess(int access, bool inherit, int pid);
+    [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern bool QueryFullProcessImageNameW(IntPtr handle, int flags, StringBuilder name, ref int size);
+    [DllImport("kernel32.dll")] static extern bool GetExitCodeProcess(IntPtr handle, out int code);
+    [DllImport("kernel32.dll")] static extern int GetPriorityClass(IntPtr handle);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool SetPriorityClass(IntPtr handle, int priorityClass);
+    [DllImport("ntdll.dll")] static extern int NtQueryInformationProcess(IntPtr handle, int infoClass, [Out] IntPtr[] info, int size, out int returned);
+
+    static readonly string[] ClassNames = { "Idle", "BelowNormal", "Normal", "AboveNormal", "High", "RealTime" };
+    static readonly int[] ClassValues = { 0x40, 0x4000, 0x20, 0x8000, 0x80, 0x100 };
+
+    public readonly List<Rule> Rules = new List<Rule>();
+    public int Polls;
+    public double FirstPollMs, TotalPollMs, MaxPollMs;
+    readonly string _pathPrefix;
+    readonly int _intervalMs;
+    readonly List<Change> _changes = new List<Change>();
+    readonly HashSet<int> _seen = new HashSet<int>(), _current = new HashSet<int>();
+    readonly ManualResetEvent _stop = new ManualResetEvent(false);
+    int[] _ids = new int[4096];
+    Thread _thread;
+
+    public HoblPriorityWatcher(string pathPrefix, int intervalMs)
+    {
+        _pathPrefix = pathPrefix.TrimEnd('\\') + "\\";
+        _intervalMs = intervalMs;
+    }
+
+    // parentPid != 0: only direct child processes of that process.
+    public void AddRule(string label, string imageName, string priority, int parentPid)
+    {
+        ClassValue(priority);
+        Rules.Add(new Rule { Label = label, ImageName = imageName, Priority = priority, ParentPid = parentPid });
+    }
+
+    public List<Change> Changes { get { lock (_changes) { return new List<Change>(_changes); } } }
+
+    public void Start()
+    {
+        FirstPollMs = Poll(); // processes that already exist are handled before the build starts
+        _thread = new Thread(() =>
+        {
+            while (!_stop.WaitOne(_intervalMs))
+            {
+                double ms = Poll();
+                Polls++;
+                TotalPollMs += ms;
+                if (ms > MaxPollMs) MaxPollMs = ms;
+            }
+        });
+        _thread.IsBackground = true;
+        _thread.Priority = ThreadPriority.AboveNormal;
+        _thread.Start();
+    }
+
+    public void Stop()
+    {
+        _stop.Set();
+        if (_thread != null) _thread.Join();
+    }
+
+    // Priority class of a running process, or null if it has exited.
+    public static string CurrentPriority(int pid)
+    {
+        IntPtr handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+        if (handle == IntPtr.Zero) return null;
+        try
+        {
+            int code;
+            return GetExitCodeProcess(handle, out code) && code == STILL_ACTIVE ? ClassName(GetPriorityClass(handle)) : null;
+        }
+        finally { CloseHandle(handle); }
+    }
+
+    // Returns the time taken in ms.
+    double Poll()
+    {
+        var watch = Stopwatch.StartNew();
+        int needed;
+        while (true)
+        {
+            if (!EnumProcesses(_ids, _ids.Length * 4, out needed)) return watch.Elapsed.TotalMilliseconds;
+            if (needed < _ids.Length * 4) break;
+            _ids = new int[_ids.Length * 2];
+        }
+        _current.Clear();
+        for (int i = 0; i < needed / 4; i++)
+        {
+            _current.Add(_ids[i]);
+            if (_seen.Add(_ids[i])) Check(_ids[i]);
+        }
+        _seen.IntersectWith(_current); // forget exited processes, so that a reused PID is checked again
+        return watch.Elapsed.TotalMilliseconds;
+    }
+
+    void Check(int pid)
+    {
+        IntPtr handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+        if (handle == IntPtr.Zero) return; // exited, or a system or other user's process
+        try
+        {
+            var path = new StringBuilder(1024);
+            int size = path.Capacity;
+            if (!QueryFullProcessImageNameW(handle, 0, path, ref size)) return;
+            string image = path.ToString();
+            if (!image.StartsWith(_pathPrefix, StringComparison.OrdinalIgnoreCase)) return;
+            string name = Path.GetFileName(image);
+            foreach (var rule in Rules)
+            {
+                if (!string.Equals(name, rule.ImageName, StringComparison.OrdinalIgnoreCase)) continue;
+                if (rule.ParentPid != 0 && ParentPid(handle) != rule.ParentPid) continue;
+                Apply(rule, pid);
+                return;
+            }
+        }
+        finally { CloseHandle(handle); }
+    }
+
+    void Apply(Rule rule, int pid)
+    {
+        var change = new Change { Label = rule.Label, Pid = pid };
+        IntPtr handle = OpenProcess(PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+        if (handle == IntPtr.Zero)
+        {
+            change.Error = "OpenProcess error " + Marshal.GetLastWin32Error();
+        }
+        else
+        {
+            change.Before = ClassName(GetPriorityClass(handle));
+            if (!SetPriorityClass(handle, ClassValue(rule.Priority))) change.Error = "SetPriorityClass error " + Marshal.GetLastWin32Error();
+            CloseHandle(handle);
+        }
+        lock (_changes) { _changes.Add(change); }
+    }
+
+    static int ParentPid(IntPtr handle)
+    {
+        var info = new IntPtr[6]; // PROCESS_BASIC_INFORMATION
+        int returned;
+        return NtQueryInformationProcess(handle, 0, info, IntPtr.Size * info.Length, out returned) == 0 ? (int)info[5].ToInt64() : -1;
+    }
+
+    static string ClassName(int value)
+    {
+        int i = Array.IndexOf(ClassValues, value);
+        return i < 0 ? "0x" + value.ToString("x") : ClassNames[i];
+    }
+
+    static int ClassValue(string name)
+    {
+        int i = Array.FindIndex(ClassNames, n => string.Equals(n, name, StringComparison.OrdinalIgnoreCase));
+        if (i < 0) throw new ArgumentException("Unknown priority class " + name);
+        return ClassValues[i];
+    }
+}
+'@
+}
+
+# rules: @{ Label; Image (e.g. MSBuild.exe); Priority (a ProcessPriorityClass name); ParentPid (optional) }
+function startPriorityWatcher {
+    param([hashtable[]]$rules, [string]$pathPrefix)
+    try {
+        addPriorityWatcherType
+        $watcher = [HoblPriorityWatcher]::new($pathPrefix, 50)
+        foreach ($rule in $rules) { $watcher.AddRule($rule.Label, $rule.Image, $rule.Priority, [int]$rule.ParentPid) }
+        $watcher.Start()
+    } catch {
+        " ERROR - Could not start the process priority watcher: $($_.Exception.Message)" | log
+        Exit 1
+    }
+    "-- Process priority watcher started (every 50 ms, executables under $pathPrefix): $(($rules | ForEach-Object { "$($_.Label) -> $($_.Priority)" }) -join ', ')" | log
+    return $watcher
+}
+
+# Stops the watcher and logs one evidence line per rule.
+function stopPriorityWatcher {
+    param($watcher)
+    $watcher.Stop()
+    $changes = $watcher.Changes
+    foreach ($rule in $watcher.Rules) {
+        $handled = @($changes | Where-Object { $_.Label -eq $rule.Label -and -not $_.Error })
+        $failed = @($changes | Where-Object { $_.Label -eq $rule.Label -and $_.Error })
+        $line = "-- Process priority: $($rule.Label) -> $($rule.Priority) for $($handled.Count) process(es)"
+        if ($handled.Count -gt 0) {
+            $already = @($handled | Where-Object { $_.Before -eq $rule.Priority }).Count
+            $running = @($handled | ForEach-Object { [HoblPriorityWatcher]::CurrentPriority($_.Pid) } | Where-Object { $_ })
+            $line += " (PIDs $($handled.Pid -join ' '); $already already $($rule.Priority)); after build $($running.Count) still running"
+            $line += ", $(@($running | Where-Object { $_ -eq $rule.Priority }).Count) of them at $($rule.Priority)"
+        }
+        if ($failed.Count -gt 0) { $line += "; failed for $(($failed | ForEach-Object { "$($_.Pid) ($($_.Error))" }) -join ', ')" }
+        $line | log
+    }
+    "-- Process priority watcher stopped: first poll $([math]::Round($watcher.FirstPollMs, 1)) ms, then $($watcher.Polls) polls, avg $([math]::Round($watcher.TotalPollMs / [math]::Max(1, $watcher.Polls), 3)) ms, max $([math]::Round($watcher.MaxPollMs, 3)) ms" | log
+}
+
+# Puts processes of the active dotnet install that an earlier run left at another priority class back to Normal.
+function resetProcessPriority {
+    param([string]$name, [string]$pathPrefix)
+    $reset = @()
+    foreach ($p in @(Get-Process -Name $name -ErrorAction SilentlyContinue)) {
+        try {
+            if ($p.PriorityClass -ne 'Normal' -and $p.Path -and $p.Path.StartsWith($pathPrefix.TrimEnd('\') + '\', 'OrdinalIgnoreCase')) {
+                $before = $p.PriorityClass
+                $p.PriorityClass = 'Normal'
+                $reset += "$($p.Id) ($before)"
+            }
+        } catch {
+            "   Could not check or reset the priority class of $name process $($p.Id): $($_.Exception.Message)" | log
+        }
+    }
+    if ($reset.Count -gt 0) { "-- Process priority: reset $($reset.Count) $name process(es) left by an earlier run to Normal: $($reset -join ', ')" | log }
 }
 
 "-- net_aspire run started" | log
 Write-RunPhaseMarker "phase.run_prep.start"
 
-# Remove exclusions left by an interrupted earlier run (no-op when none were recorded).
+# Remove exclusions and power settings left by an interrupted earlier run (no-op when none were recorded).
 removeDefenderExclusions
+restorePowerSettings
+
+$aspireDir = & "$PSScriptRoot\net_aspire_workload.ps1" -WorkloadDrive $WorkloadDrive -ErrorAction Stop
 
 # Change to aspire directory
 if (-not (Test-Path $aspireDir)) {
@@ -214,6 +824,103 @@ if (-not $dotnetCmd) {
 "-- All installed SDKs:" | log
 dotnet --list-sdks 2>&1 | ForEach-Object { "   $_" | log }
 
+# Optional: patched compiler server (experiment). Without -vbcsPatch, restore the original left by an earlier run.
+$roslynDir = Join-Path (Split-Path $dotnetCmd.Source -Parent) "sdk\$((dotnet --version 2>&1 | Out-String).Trim())\Roslyn\bincore"
+if ($vbcsPatch) {
+    applyVbcsPatch -roslynDir $roslynDir
+} else {
+    restoreVbcs
+}
+$vbcsDll = Join-Path $roslynDir "VBCSCompiler.dll"
+if (Test-Path $vbcsDll) {
+    "-- VBCSCompiler.dll: $([Diagnostics.FileVersionInfo]::GetVersionInfo($vbcsDll).ProductVersion) sha256=$((Get-FileHash $vbcsDll -Algorithm SHA256).Hash)" | log
+}
+
+# Optional: Csc yields its MSBuild node while compiling (experiment). Without -cscYield, restore the original left by an earlier run.
+$cscTargets = Join-Path (Split-Path $roslynDir -Parent) "Microsoft.CSharp.Core.targets"
+if ($cscYield) {
+    applyCscYield -target $cscTargets -mode $cscYield
+} else {
+    restoreCscYield
+}
+if (Test-Path $cscTargets) {
+    $cscYieldMode = getCscYieldMode $cscTargets
+    if ($cscYieldMode -ne $cscYield) {
+        " ERROR - Microsoft.CSharp.Core.targets has csc yield patch '$cscYieldMode' instead of '$cscYield': $cscTargets" | log
+        Exit 1
+    }
+    $cscYieldState = switch ($cscYieldMode) {
+        "attribute" { 'Csc YieldDuringToolExecution="true" (csc_yield=1)' }
+        "task" { "HoblYieldingCsc YieldDuringToolExecution=`"true`" (csc_yield=2, HoblYieldingCsc.dll sha256=$((Get-FileHash (Join-Path (Split-Path $cscTargets -Parent) 'HoblYieldingCsc.dll') -Algorithm SHA256).Hash))" }
+        default { "SDK original" }
+    }
+    "-- Microsoft.CSharp.Core.targets: $cscYieldState sha256=$((Get-FileHash $cscTargets -Algorithm SHA256).Hash)" | log
+}
+
+# Optional: process priorities for the timed build (experiment). Without them, put back processes that an earlier run
+# left changed (normally the first loop of each row restarts them anyway).
+$dotnetRoot = Split-Path $dotnetCmd.Source -Parent
+if (-not $vbcsPriority) { resetProcessPriority -name VBCSCompiler -pathPrefix $dotnetRoot }
+if (-not $msbuildPriority) { resetProcessPriority -name MSBuild -pathPrefix $dotnetRoot }
+
+# ============================================================================
+# Optional: CPU benchmark instead of clean/restore/build (experiment)
+# ============================================================================
+if ($cpuBench) {
+    # Same IL and .NET runtime as on macOS; the roslyn kernel compiles in memory with this SDK's Roslyn.
+    $benchDll = "$PSScriptRoot\cpu_bench\CpuBench.dll"
+    if (-not (Test-Path $benchDll)) {
+        " ERROR - CPU benchmark not found: $benchDll" | log
+        Exit 1
+    }
+    "-- CPU benchmark: dotnet $benchDll --roslyn $roslynDir" | log
+    Write-RunPhaseMarker "phase.run_prep.end"
+    Write-RunPhaseMarker "phase.run_build.start"
+    dotnet $benchDll --roslyn $roslynDir --csv $metricsFile 2>&1 | ForEach-Object { "$_" | log }
+    $benchExit = $LASTEXITCODE
+    Write-RunPhaseMarker "phase.run_build.end"
+    if ($benchExit -ne 0) {
+        " ERROR - CPU benchmark failed with exit code $benchExit" | log
+        Exit 1
+    }
+    Exit 0
+}
+
+# ============================================================================
+# Optional: A/B build of open-source repositories instead of Aspire (experiment)
+# ============================================================================
+if ($ossBench) {
+    # A private copy of this dotnet install (active SDK only) in which Roslyn\bincore\VBCSCompiler.dll is switched between
+    # the original and vbcs_patch\VBCSCompiler.pooled.dll in blocks orig,patched,patched,orig; the system install is never
+    # modified. Each block: fresh compiler server, one warm-up build, -ossBenchPerBlock clean (untimed) + timed builds.
+    $ossRoot = "$scriptDrive\hobl_bin\oss_bench"
+    $ossRunId = Get-Date -Format 'yyyyMMdd_HHmmss'
+    $ossSdkVersion = (dotnet --version 2>&1 | Out-String).Trim()
+    $ossBase, $ossPatched = $ossBenchVariants -split ':'
+    if ($ossBase -eq $ossPatched -or $ossPatched -eq 'orig') {
+        " ERROR - -ossBenchVariants needs two different variants and B cannot be orig: $ossBenchVariants" | log
+        Exit 1
+    }
+    $ossArgs = @{ PatchedDll = "$PSScriptRoot\vbcs_patch\$($vbcsPatchFiles[$ossPatched])"; PatchedName = $ossPatched }
+    if ($ossBase -ne 'orig') { $ossArgs.BaseDll = "$PSScriptRoot\vbcs_patch\$($vbcsPatchFiles[$ossBase])"; $ossArgs.BaseName = $ossBase }
+    "-- OSS bench: repos $ossBench, $ossBase vs $ossPatched, $ossBenchPerBlock builds per block, SDK $ossSdkVersion, root $ossRoot, run $ossRunId" | log
+    Write-RunPhaseMarker "phase.run_prep.end"
+    Write-RunPhaseMarker "phase.run_build.start"
+    & "$PSScriptRoot\oss_bench\Invoke-OssBench.ps1" -Root $ossRoot -SdkSource (Split-Path $dotnetCmd.Source -Parent) `
+        -SdkVersion $ossSdkVersion @ossArgs -Repos $ossBench `
+        -PerBlock $ossBenchPerBlock -RunId $ossRunId -MetricsCsv $metricsFile -NuGetMirror auto *>&1 | ForEach-Object { "$_" | log }
+    Write-RunPhaseMarker "phase.run_build.end"
+    $ossOut = "$scriptDrive\hobl_data\oss_bench"
+    New-Item -ItemType Directory -Force $ossOut | Out-Null
+    Copy-Item "$ossRoot\results\$ossRunId.*" $ossOut -Force -ErrorAction SilentlyContinue
+    Copy-Item "$ossRoot\logs\$ossRunId" (Join-Path $ossOut $ossRunId) -Recurse -Force -ErrorAction SilentlyContinue
+    if (-not (Test-Path "$ossRoot\results\$ossRunId.ndjson")) {
+        " ERROR - OSS bench produced no results" | log
+        Exit 1
+    }
+    Exit 0
+}
+
 # Increase Playwright browser download timeout (default is too short for slow CDN)
 $env:PLAYWRIGHT_DOWNLOAD_CONNECTION_TIMEOUT = "300000"
 "-- Set PLAYWRIGHT_DOWNLOAD_CONNECTION_TIMEOUT=300000 (5 minutes)" | log
@@ -237,7 +944,69 @@ if ($defenderExclusion) {
             Exit 1
         }
     }
-    addDefenderExclusions -paths $exclusionPaths
+    $exclusionProcesses = @()
+    if ($defenderProcessExclusion) {
+        # Build processes of the active SDK: dotnet host, MSBuild nodes, the compiler server and its csc fallback.
+        $sdkDir = Join-Path (Split-Path $dotnetCmd.Source -Parent) "sdk\$((dotnet --version 2>&1 | Out-String).Trim())"
+        $exclusionProcesses = @($dotnetCmd.Source, "$sdkDir\MSBuild.exe", "$sdkDir\Roslyn\bincore\VBCSCompiler.exe", "$sdkDir\Roslyn\bincore\csc.exe")
+        foreach ($p in $exclusionProcesses) {
+            if (-not (Test-Path $p)) {
+                " ERROR - Defender process exclusion image not found: $p" | log
+                Exit 1
+            }
+        }
+    }
+    addDefenderExclusions -paths $exclusionPaths -processes $exclusionProcesses
+}
+
+# ============================================================================
+# Optional: build environment and build server restart (experiment)
+# ============================================================================
+if ($buildEnv) {
+    foreach ($pair in $buildEnv -split ',') {
+        $name, $value = $pair -split '=', 2
+        Set-Item -Path "Env:$name" -Value $value
+        "-- Build environment: $name=$value" | log
+    }
+}
+if ($vbcsShards -gt 1) {
+    $shardTargets = "$PSScriptRoot\vbcs_shards.targets"
+    if (-not (Test-Path $shardTargets)) {
+        " ERROR - Compiler server shard targets not found: $shardTargets" | log
+        Exit 1
+    }
+    # vbcs_shards.targets sets SharedCompilationId (the compiler server pipe name) from a stable hash of the project
+    # name, so compilations are spread over this many VBCSCompiler processes.
+    $env:CustomAfterMicrosoftCommonTargets = $shardTargets
+    $env:NET_ASPIRE_VBCS_SHARDS = "$vbcsShards"
+    "-- Compiler server shards: $vbcsShards (CustomAfterMicrosoftCommonTargets=$shardTargets)" | log
+}
+if ($codegenRelease) {
+    $codegenTargets = "$PSScriptRoot\codegen_release.targets"
+    if (-not (Test-Path $codegenTargets)) {
+        " ERROR - Code generator targets not found: $codegenTargets" | log
+        Exit 1
+    }
+    # The repo builds its code generators in Debug and runs them with `dotnet exec`; codegen_release.targets compiles
+    # them (and the projects they load) optimized and without DEBUG, keeping their Debug output paths.
+    $env:CustomAfterDirectoryBuildTargets = $codegenTargets
+    "-- Code generators compiled like Release (CustomAfterDirectoryBuildTargets=$codegenTargets)" | log
+}
+if ($roslynLog) {
+    # Roslyn's compiler-server client (Csc task) and server write timestamped per-request logs (server.<pid>.log) into the
+    # existing directory named by RoslynCommandLineLogFile; the server reads it only at startup (restarted below on loop 1).
+    # The server keeps its log open, and HOBL's result upload cannot read files open for writing, so the directory is
+    # outside hobl_data and the logs are copied there after each build.
+    $roslynLogDir = "$scriptDrive\hobl_bin\net_aspire_roslynlog"
+    New-Item -ItemType Directory -Force $roslynLogDir | Out-Null
+    $env:RoslynCommandLineLogFile = $roslynLogDir
+    "-- Roslyn compiler-server logging: RoslynCommandLineLogFile=$roslynLogDir" | log
+}
+if ($shutdownBuildServers) {
+    # MSBuild nodes and VBCSCompiler outlive a build; restart them so they start with this run's environment.
+    "-- Shutting down MSBuild nodes and compiler servers" | log
+    shutdownBuildServers
+    if ($roslynLog) { Remove-Item "$roslynLogDir\*.log" -Force -ErrorAction SilentlyContinue }
 }
 
 # ============================================================================
@@ -260,13 +1029,43 @@ check($lastexitcode)
 # Build phase (timed)
 # ============================================================================
 $buildArgs = @("build", "Aspire.slnx", "--no-restore")
+if ($skipPlaywrightBrowserInstall) {
+    # Aspire v17.0.0 installs Playwright browsers after building its Playwright test projects on
+    # local Windows builds; microsoft/aspire#22815 (after v17.0.0) made this opt-in.
+    $buildArgs += "-p:InstallBrowsersForPlaywright=false"
+    "-- Playwright browser install skipped (matches microsoft/aspire#22815)" | log
+}
+if ($maxCpuCount -gt 0) {
+    $buildArgs += "-maxcpucount:$maxCpuCount"
+    "-- MSBuild worker nodes limited to $maxCpuCount" | log
+}
 if ($binlog) {
     $binlogFile = Join-Path "$scriptDrive\hobl_data" "net_aspire_build_$(Get-Date -Format 'yyyyMMdd_HHmmss_fffffff').binlog"
     $buildArgs += "-bl:$binlogFile"
     "-- Binary logging enabled (adds build overhead): $binlogFile" | log
 }
 
+if ($powerPolicy) {
+    applyPowerPolicy -policy $powerPolicy
+} else {
+    logPowerSettings "default"
+}
+
 "-- Build command: dotnet $($buildArgs -join ' ')" | log
+$priorityWatcher = $null
+if ($vbcsPriority -or $msbuildPriority) {
+    $priorityRules = @()
+    if ($vbcsPriority) { $priorityRules += @{ Label = "VBCSCompiler"; Image = "VBCSCompiler.exe"; Priority = $vbcsPriority } }
+    if ($msbuildPriority) {
+        # SDK 11 `dotnet build` hands the build to the MSBuild server (MSBuild.exe /nodemode:8), which runs the scheduler and
+        # the in-proc node 1 and starts the worker nodes (MSBuild.exe /nodemode:1). The dotnet process started here is then
+        # only the server's client, but it runs the scheduler itself when the MSBuild server is not used. Note: MSBuild keeps
+        # only Normal and BelowNormal worker nodes for reuse, so raised worker nodes exit after each build (the server stays).
+        $priorityRules += @{ Label = "MSBuild"; Image = "MSBuild.exe"; Priority = $msbuildPriority }
+        $priorityRules += @{ Label = "dotnet build"; Image = "dotnet.exe"; Priority = $msbuildPriority; ParentPid = $PID }
+    }
+    $priorityWatcher = startPriorityWatcher -rules $priorityRules -pathPrefix $dotnetRoot
+}
 "-- net_aspire build started" | log
 Write-RunPhaseMarker "phase.run_prep.end"
 Write-RunPhaseMarker "phase.run_build.start"
@@ -274,8 +1073,24 @@ Write-RunPhaseMarker "phase.run_build.start"
 $buildDuration = Measure-Command {
     dotnet @buildArgs > "$logDir\net_aspire_build.log" 2>&1
 }
-check($lastexitcode)
+$buildExitCode = $lastexitcode
+if ($priorityWatcher) { stopPriorityWatcher -watcher $priorityWatcher }
+check($buildExitCode)
 removeDefenderExclusions
+restorePowerSettings
+"-- VBCSCompiler processes after build: $(@(Get-Process -Name VBCSCompiler -ErrorAction SilentlyContinue).Count)" | log
+if ($codegenRelease) {
+    $optimized = @(Select-String -Path "$logDir\net_aspire_build.log" -Pattern 'HOBL codegen_release: (\S+) \(\S*\) Optimize=true' |
+        ForEach-Object { $_.Matches[0].Groups[1].Value } | Sort-Object -Unique)
+    "-- Code generators compiled optimized: $($optimized.Count) project(s): $($optimized -join ', ')" | log
+}
+if ($roslynLog) {
+    # Copy-Item can read logs that the compiler servers keep open; the logs of all loops so far accumulate in each file.
+    $roslynLogCopy = "$scriptDrive\hobl_data\roslynlog"
+    New-Item -ItemType Directory -Force $roslynLogCopy | Out-Null
+    Copy-Item "$roslynLogDir\*.log" $roslynLogCopy -Force -ErrorAction SilentlyContinue
+    "-- Roslyn compiler-server logs: $(@(Get-ChildItem $roslynLogCopy -Filter *.log).Count) file(s) copied to $roslynLogCopy" | log
+}
 
 $buildTime = [math]::Round($buildDuration.TotalSeconds, 2)
 "-- net_aspire build completed in ${buildTime}s" | log

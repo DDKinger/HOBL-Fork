@@ -7,6 +7,7 @@
 
 import logging
 import os
+import re
 import core.app_scenario
 from core.parameters import Params
 import time
@@ -21,6 +22,10 @@ class MacNetAspire(core.app_scenario.Scenario):
     # Set default parameters
     Params.setDefault(module, 'loops', '4')
     Params.setDefault(module, 'binlog', '0', desc="Collect an MSBuild binary log for each build (adds overhead).", valOptions=['0', '1'])
+    Params.setDefault(module, 'max_cpu_count', '0', desc="Experiment: limit MSBuild worker nodes for the timed build (-maxcpucount:N). 0 = MSBuild default (one node per logical CPU).")
+    Params.setDefault(module, 'build_env', '', desc="Experiment: comma-separated NAME=VALUE environment variables for clean/restore/build, e.g. DOTNET_ThreadPool_UnfairSemaphoreSpinLimit=0. Build servers are restarted before the first loop so they pick the values up.")
+    Params.setDefault(module, 'cpu_bench', '0', desc="Experiment: run the CPU benchmark (mac_net_aspire_resources/cpu_bench, same IL as on Windows) in each loop instead of clean/restore/build.", valOptions=['0', '1'])
+    Params.setDefault(module, 'vbcs_shards', '0', desc="Experiment: spread compilations over N compiler servers instead of one, by setting SharedCompilationId from a hash of the project name (mac_net_aspire_resources/vbcs_shards.targets). 0 or 1 = one shared server (default).")
 
 
     def setUp(self):
@@ -28,6 +33,16 @@ class MacNetAspire(core.app_scenario.Scenario):
         self.platform = Params.get('global', 'platform')
         self.loops = Params.get(self.module, 'loops')
         self.binlog = Params.get(self.module, 'binlog') == '1'
+        self.max_cpu_count = int(Params.get(self.module, 'max_cpu_count'))
+        if self.max_cpu_count < 0:
+            raise ValueError(f"{self.module}:max_cpu_count must be 0 (MSBuild default) or a positive node count, got {self.max_cpu_count}.")
+        self.build_env = Params.get(self.module, 'build_env').strip()
+        if self.build_env and not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*=[^,\s"\']*(,[A-Za-z_][A-Za-z0-9_]*=[^,\s"\']*)*', self.build_env):
+            raise ValueError(f"{self.module}:build_env must be comma-separated NAME=VALUE pairs without spaces, got {self.build_env!r}.")
+        self.vbcs_shards = int(Params.get(self.module, 'vbcs_shards'))
+        if not 0 <= self.vbcs_shards <= 64:
+            raise ValueError(f"{self.module}:vbcs_shards must be between 0 and 64, got {self.vbcs_shards}.")
+        self.cpu_bench = Params.get(self.module, 'cpu_bench') == '1'
 
         self.target = f"{self.dut_exec_path}/{self.resources}"
 
@@ -64,9 +79,19 @@ class MacNetAspire(core.app_scenario.Scenario):
 
     def runTest(self):
         run_args = " --binlog" if self.binlog else ""
+        if self.max_cpu_count > 0:
+            run_args += f" --max-cpu-count {self.max_cpu_count}"
+        if self.build_env:
+            run_args += f" --build-env {self.build_env}"
+        if self.vbcs_shards > 1:
+            run_args += f" --vbcs-shards {self.vbcs_shards}"
+        if self.cpu_bench:
+            run_args += " --cpu-bench"
         for i in range(int(self.loops)):
             logging.info(f"Running loop {i + 1}")
-            self._call(["zsh", f"{self.target}/{self.module}_run.sh{run_args}"])
+            # Restart MSBuild nodes and compiler servers before the first (warm-up) loop so they run with this study's settings.
+            first_loop_args = " --shutdown-build-servers" if i == 0 else ""
+            self._call(["zsh", f"{self.target}/{self.module}_run.sh{run_args}{first_loop_args}"])
 
             # TODO: Do we need to call teardown script between each loop to clear cache?
 

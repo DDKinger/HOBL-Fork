@@ -1,0 +1,14 @@
+<!-- Builds HoblYieldingCsc.dll against the Roslyn and MSBuild assemblies of the SDK that builds it (SDK 11.0.100):
+     dotnet build -c Release, then copy bin\Release\net11.0\HoblYieldingCsc.dll next to this file. -->
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <Nullable>disable</Nullable>
+    <Deterministic>true</Deterministic>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="Microsoft.Build.Tasks.CodeAnalysis" HintPath="$(RoslynTargetsPath)\Microsoft.Build.Tasks.CodeAnalysis.dll" Private="false" />
+    <Reference Include="Microsoft.Build.Framework" HintPath="$(MSBuildBinPath)\Microsoft.Build.Framework.dll" Private="false" />
+    <Reference Include="Microsoft.Build.Utilities.Core" HintPath="$(MSBuildBinPath)\Microsoft.Build.Utilities.Core.dll" Private="false" />
+  </ItemGroup>
+</Project>

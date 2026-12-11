@@ -2,7 +2,8 @@
 # Licensed under the MIT license. See LICENSE file in the project root for full license information.
 
 param(
-    [string]$logFile = ""
+    [string]$logFile = "",
+    [string]$WorkloadDrive = ""
 )
 
 $scriptDrive = Split-Path -Qualifier $PSScriptRoot
@@ -53,17 +54,94 @@ Set-Content -Path $logFile -encoding utf8 "-- net_aspire teardown started ($logS
 # Safety net: remove Defender exclusions left by an interrupted net_aspire_run.ps1 -defenderExclusion run.
 $defenderExclusionStateFile = "$scriptDrive\hobl_bin\net_aspire_defender_exclusions.txt"
 if (Test-Path $defenderExclusionStateFile) {
-    $paths = @(Get-Content $defenderExclusionStateFile | Where-Object { $_ })
-    "-- Removing leftover Defender exclusions: $($paths -join '; ')" | log
+    # One entry per line: a path exclusion, or "process<TAB><image path>" for a process exclusion.
+    $entries = @(Get-Content $defenderExclusionStateFile | Where-Object { $_ })
+    $paths = @($entries | Where-Object { $_ -notmatch "^process`t" })
+    $processes = @($entries | Where-Object { $_ -match "^process`t" } | ForEach-Object { ($_ -split "`t", 2)[1] })
+    "-- Removing leftover Defender exclusions: $(($paths + $processes) -join '; ')" | log
     try {
         if ($paths.Count -gt 0) { Remove-MpPreference -ExclusionPath $paths -ErrorAction Stop }
+        if ($processes.Count -gt 0) { Remove-MpPreference -ExclusionProcess $processes -ErrorAction Stop }
         Remove-Item $defenderExclusionStateFile -Force
     } catch {
         " ERROR - Failed to remove Defender exclusions: $($_.Exception.Message)" | log
     }
 }
 
-$aspireDir = "$scriptDrive\aspire_v17"
+# Safety net: restore processor power settings left by an interrupted net_aspire_run.ps1 -powerPolicy run.
+$powerStateFile = "$scriptDrive\hobl_bin\net_aspire_power_settings.txt"
+if (Test-Path $powerStateFile) {
+    "-- Restoring leftover processor power settings" | log
+    $failed = $false
+    foreach ($line in @(Get-Content $powerStateFile | Where-Object { $_ })) {
+        $scheme, $alias, $value = $line -split '\s+'
+        powercfg /setacvalueindex $scheme SUB_PROCESSOR $alias $value 2>&1 | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            " ERROR - Failed to restore processor power setting $scheme $alias=$value" | log
+            $failed = $true
+        }
+    }
+    powercfg /setactive SCHEME_CURRENT 2>&1 | Out-Null
+    if (-not $failed) { Remove-Item $powerStateFile -Force }
+}
+
+# Safety net: restore the SDK's VBCSCompiler.dll replaced by a net_aspire_run.ps1 -vbcsPatch run.
+$vbcsStateFile = "$scriptDrive\hobl_bin\net_aspire_vbcs_patch.txt"
+$vbcsBackupFile = "$scriptDrive\hobl_bin\net_aspire_vbcs_original.dll"
+if (Test-Path $vbcsStateFile) {
+    $target, $originalHash = (Get-Content $vbcsStateFile -Raw).Trim() -split "`t"
+    "-- Restoring the SDK's original VBCSCompiler.dll: $target" | log
+    dotnet build-server shutdown 2>&1 | Out-Null
+    # Compiler servers started for -vbcsShards pipe names are not reached by build-server shutdown and keep the DLL open.
+    $servers = @(Get-Process -Name VBCSCompiler -ErrorAction SilentlyContinue)
+    if ($servers.Count -gt 0) {
+        "   Stopping $($servers.Count) remaining VBCSCompiler process(es)" | log
+        $servers | Stop-Process -Force -ErrorAction SilentlyContinue
+        $servers | ForEach-Object { $_.WaitForExit(10000) | Out-Null }
+    }
+    try {
+        Copy-Item $vbcsBackupFile $target -Force -ErrorAction Stop
+        if ((Get-FileHash $target -Algorithm SHA256).Hash -eq $originalHash) {
+            Remove-Item $vbcsStateFile, $vbcsBackupFile -Force
+        } else {
+            " ERROR - Restored VBCSCompiler.dll does not match the original hash: $target" | log
+        }
+    } catch {
+        " ERROR - Failed to restore $target : $($_.Exception.Message)" | log
+    }
+}
+
+# Safety net: restore the SDK's Microsoft.CSharp.Core.targets patched by a net_aspire_run.ps1 -cscYield run, and remove
+# the HoblYieldingCsc.dll that -cscYield task copies next to it.
+$cscYieldStateFile = "$scriptDrive\hobl_bin\net_aspire_csc_yield.txt"
+$cscYieldBackupFile = "$scriptDrive\hobl_bin\net_aspire_csc_yield_original.targets"
+if (Test-Path $cscYieldStateFile) {
+    $target, $originalHash = (Get-Content $cscYieldStateFile -Raw).Trim() -split "`t"
+    "-- Restoring the SDK's original Microsoft.CSharp.Core.targets: $target" | log
+    # The MSBuild server and nodes keep imported targets cached (and HoblYieldingCsc.dll loaded); stop them first.
+    dotnet build-server shutdown 2>&1 | Out-Null
+    try {
+        Copy-Item $cscYieldBackupFile $target -Force -ErrorAction Stop
+        $taskDll = Join-Path (Split-Path $target -Parent) "HoblYieldingCsc.dll"
+        for ($i = 0; Test-Path $taskDll; $i++) {
+            try {
+                Remove-Item $taskDll -Force -ErrorAction Stop
+            } catch {
+                if ($i -ge 20) { throw }
+                Start-Sleep -Milliseconds 500
+            }
+        }
+        if ((Get-FileHash $target -Algorithm SHA256).Hash -eq $originalHash) {
+            Remove-Item $cscYieldStateFile, $cscYieldBackupFile -Force
+        } else {
+            " ERROR - Restored Microsoft.CSharp.Core.targets does not match the original hash: $target" | log
+        }
+    } catch {
+        " ERROR - Failed to restore $target : $($_.Exception.Message)" | log
+    }
+}
+
+$aspireDir = & "$PSScriptRoot\net_aspire_workload.ps1" -WorkloadDrive $WorkloadDrive -ErrorAction Stop
 if (Test-Path $aspireDir) {
     "-- Cleaning Aspire build artifacts" | log
     Set-Location $aspireDir

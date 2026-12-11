@@ -2,7 +2,8 @@
 # Licensed under the MIT license. See LICENSE file in the project root for full license information.
 
 param(
-    [string]$logFile = ""
+    [string]$logFile = "",
+    [string]$WorkloadDrive = ""
 )
 
 $scriptDrive = Split-Path -Qualifier $PSScriptRoot
@@ -19,7 +20,6 @@ if (-not $logFile) { $logFile = "$scriptDrive\hobl_data\net_aspire_prep.log" }
 # Aspire v17 lives in its own directory so it never overwrites the v9.4.2 checkout
 # (<drive>\aspire) used by older prep_versions of this scenario.
 $aspireTag = "v17.0.0"
-$aspireDir = "$scriptDrive\aspire_v17"
 $dotnetSdkVersion = "11.0.100"
 
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
@@ -186,8 +186,9 @@ check($lastexitcode)
 # -------------------------------------------------------------------
 # Clone and checkout Aspire repo
 # -------------------------------------------------------------------
+$aspireDir = & "$PSScriptRoot\net_aspire_workload.ps1" -WorkloadDrive $WorkloadDrive -ErrorAction Stop
 "-- Cloning dotnet/aspire repository to $aspireDir" | log
-Set-Location $scriptDrive\
+Set-Location (Split-Path -Parent $aspireDir)
 git clone https://github.com/dotnet/aspire.git $aspireDir
 checkGitClone $lastexitcode $aspireDir
 

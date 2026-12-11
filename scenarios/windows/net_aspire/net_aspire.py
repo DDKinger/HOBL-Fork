@@ -6,7 +6,9 @@
 ##
 
 import logging
+import ntpath
 import os
+import re
 import core.app_scenario
 from core.parameters import Params
 from datetime import datetime
@@ -20,8 +22,24 @@ class NetAspire(core.app_scenario.Scenario):
 
     # Set default parameters
     Params.setDefault(module, 'loops', '4')
+    Params.setDefault(module, 'workload_drive', '', desc="Optional DUT drive for the Aspire checkout, NuGet caches and TEMP (e.g. E:). Default: the HOBL script drive.")
     Params.setDefault(module, 'binlog', '0', desc="Collect an MSBuild binary log for each build (adds overhead).", valOptions=['0', '1'])
-    Params.setDefault(module, 'defender_exclusion', '0', desc="Experiment: temporarily exclude the Aspire checkout, NuGet cache and dotnet install from Microsoft Defender during each run (requires admin; removed afterwards).", valOptions=['0', '1'])
+    Params.setDefault(module, 'defender_exclusion', '0', desc="Experiment: temporarily exclude the Aspire checkout, NuGet cache and dotnet install from Microsoft Defender during each run (requires admin; removed afterwards). 2 = also exclude the build processes (dotnet, MSBuild, VBCSCompiler, csc).", valOptions=['0', '1', '2'])
+    Params.setDefault(module, 'skip_playwright_browser_install', '0', desc="Skip Playwright browser installation during the timed build, matching microsoft/aspire#22815 (0 = install, the Aspire v17.0.0 local Windows default).", valOptions=['0', '1'])
+    Params.setDefault(module, 'max_cpu_count', '0', desc="Experiment: limit MSBuild worker nodes for the timed build (-maxcpucount:N). 0 = MSBuild default (one node per logical CPU).")
+    Params.setDefault(module, 'build_env', '', desc="Experiment: comma-separated NAME=VALUE environment variables for clean/restore/build, e.g. DOTNET_ThreadPool_UnfairSemaphoreSpinLimit=0. Build servers are restarted before the first loop so they pick the values up.")
+    Params.setDefault(module, 'vbcs_patch', '0', desc="Experiment: swap in a patched SDK 11.0.100 compiler server (net_aspire_resources\\vbcs_patch) whose BuildRequest.ReadAsync reads the whole request before parsing: 1 = into new byte[length] (VBCSCompiler.dll), 2 = into a buffer rented from ArrayPool<byte>.Shared (VBCSCompiler.pooled.dll), 3 = control: the same sources and build without the fix (VBCSCompiler.rebuilt.dll; separates the fix from the rebuild, which is IL-only while the SDK's original is ReadyToRun). The SDK's original file is restored by the next run without this option and by teardown.", valOptions=['0', '1', '2', '3'])
+    Params.setDefault(module, 'codegen_release', '0', desc="Experiment: compile the repo's build-time code generators (ConfigurationSchemaGenerator, Aspire.Hosting.Native.CodeGeneration and the projects they load) optimized and without DEBUG as in a Release build, keeping their Debug output paths (net_aspire_resources\\codegen_release.targets via CustomAfterDirectoryBuildTargets). The Debug build runs them with dotnet exec about 74 times per build.", valOptions=['0', '1'])
+    Params.setDefault(module, 'roslyn_log', '0', desc="Diagnostics: Roslyn compiler-server client/server logs (RoslynCommandLineLogFile) for every compile, written outside hobl_data while the servers hold them open and copied to hobl_data\\roslynlog after each build (about 27 MB per build). Adds a little overhead; not for timing rows.", valOptions=['0', '1'])
+    Params.setDefault(module, 'cpu_bench', '0', desc="Experiment: run the CPU benchmark (net_aspire_resources\\cpu_bench, same IL as on macOS) in each loop instead of clean/restore/build.", valOptions=['0', '1'])
+    Params.setDefault(module, 'vbcs_shards', '0', desc="Experiment: spread compilations over N compiler servers (VBCSCompiler processes) instead of one, by setting SharedCompilationId from a hash of the project name (net_aspire_resources\\vbcs_shards.targets). 0 or 1 = one shared server (default).")
+    Params.setDefault(module, 'oss_bench', '', desc="Experiment: instead of Aspire, A/B-build these open-source repositories (comma-separated names from net_aspire_resources\\oss_bench\\repos.json, e.g. orleans,jellyfin) with the original and the patched (vbcs_patch\\VBCSCompiler.pooled.dll) compiler server, swapped in a private copy of the active .NET SDK in blocks orig,patched,patched,orig. The system install is not modified. Runs once per row (loops is ignored).")
+    Params.setDefault(module, 'oss_bench_per_block', '2', desc="Measured builds per block for oss_bench (each block starts with a fresh compiler server and one warm-up build).")
+    Params.setDefault(module, 'oss_bench_variants', 'orig:pooled', desc="Compiler servers compared by oss_bench as A:B, from orig (the SDK's own), buffered, pooled, rebuilt (vbcs_patch variants; rebuilt = unpatched control). B cannot be orig.")
+    Params.setDefault(module, 'power_policy', '', desc="Experiment: processor power policy for the timed build, restored afterwards. perf = EPP 0, min processor state 100%, no core parking; pcore = perf + schedule threads on performance cores only.", valOptions=['', 'perf', 'pcore'])
+    Params.setDefault(module, 'vbcs_priority', '', desc="Experiment: priority class of the compiler server (VBCSCompiler.exe) during the timed build, set by a watcher in the run script within about 50 ms of the process appearing. belownormal = lower it, so that MSBuild's scheduling and IPC threads do not queue behind compiler threads; abovenormal = raise it, so that compilations (often on the critical path) are not preempted by other build work. Empty = unchanged (processes left changed by an earlier run are reset to Normal).", valOptions=['', 'belownormal', 'abovenormal'])
+    Params.setDefault(module, 'msbuild_priority', '', desc="Experiment: priority class of the MSBuild processes during the timed build, set like vbcs_priority: the MSBuild server (MSBuild.exe /nodemode:8, which runs the scheduler and the in-proc node in SDK 11), the worker nodes (MSBuild.exe /nodemode:1) and the dotnet build process. abovenormal = raise them. Note: MSBuild reuses only Normal or BelowNormal worker nodes, so raised nodes exit after each build and every loop starts new ones (vbcs_priority=belownormal gives MSBuild the same lead over the compiler and keeps node reuse). Empty = unchanged (processes left changed by an earlier run are reset to Normal).", valOptions=['', 'abovenormal'])
+    Params.setDefault(module, 'csc_yield', '0', desc="Experiment: let the Csc task yield its MSBuild node while compiling, by patching the SDK's Roslyn\\Microsoft.CSharp.Core.targets (build servers are restarted on every change; the original is restored by the next run without this option and by teardown). 1 = YieldDuringToolExecution=\"true\" on the stock Csc task: no effect with the compiler server, because ToolTask only yields while it waits for a csc.exe process. 2 = the same on HoblYieldingCsc (net_aspire_resources\\csc_yield), a Csc subclass that also yields while the compiler server compiles.", valOptions=['0', '1', '2'])
 
 
     def setUp(self):
@@ -29,7 +47,61 @@ class NetAspire(core.app_scenario.Scenario):
         self.platform = Params.get('global', 'platform')
         self.loops = Params.get(self.module, 'loops')
         self.binlog = Params.get(self.module, 'binlog') == '1'
-        self.defender_exclusion = Params.get(self.module, 'defender_exclusion') == '1'
+        self.defender_exclusion = Params.get(self.module, 'defender_exclusion').strip()
+        if self.defender_exclusion not in ('0', '1', '2'):
+            raise ValueError(f"{self.module}:defender_exclusion must be 0, 1 or 2, got {self.defender_exclusion!r}.")
+        self.skip_playwright_browser_install = Params.get(self.module, 'skip_playwright_browser_install') == '1'
+        self.max_cpu_count = int(Params.get(self.module, 'max_cpu_count'))
+        if self.max_cpu_count < 0:
+            raise ValueError(f"{self.module}:max_cpu_count must be 0 (MSBuild default) or a positive node count, got {self.max_cpu_count}.")
+        self.build_env = Params.get(self.module, 'build_env').strip()
+        if self.build_env and not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*=[^,\s"]*(,[A-Za-z_][A-Za-z0-9_]*=[^,\s"]*)*', self.build_env):
+            raise ValueError(f"{self.module}:build_env must be comma-separated NAME=VALUE pairs without spaces, got {self.build_env!r}.")
+        self.vbcs_patch = Params.get(self.module, 'vbcs_patch').strip()
+        if self.vbcs_patch not in ('0', '1', '2', '3'):
+            raise ValueError(f"{self.module}:vbcs_patch must be 0, 1, 2 or 3, got {self.vbcs_patch!r}.")
+        self.cpu_bench = Params.get(self.module, 'cpu_bench') == '1'
+        self.vbcs_shards = int(Params.get(self.module, 'vbcs_shards'))
+        if not 0 <= self.vbcs_shards <= 64:
+            raise ValueError(f"{self.module}:vbcs_shards must be between 0 and 64, got {self.vbcs_shards}.")
+        self.oss_bench = Params.get(self.module, 'oss_bench').strip()
+        if self.oss_bench and not re.fullmatch(r'[A-Za-z0-9_.-]+(,[A-Za-z0-9_.-]+)*', self.oss_bench):
+            raise ValueError(f"{self.module}:oss_bench must be comma-separated repository names without spaces, got {self.oss_bench!r}.")
+        self.oss_bench_per_block = int(Params.get(self.module, 'oss_bench_per_block'))
+        if not 1 <= self.oss_bench_per_block <= 20:
+            raise ValueError(f"{self.module}:oss_bench_per_block must be between 1 and 20, got {self.oss_bench_per_block}.")
+        self.oss_bench_variants = Params.get(self.module, 'oss_bench_variants').strip()
+        m = re.fullmatch(r'(orig|buffered|pooled|rebuilt):(buffered|pooled|rebuilt)', self.oss_bench_variants)
+        if not m or m[1] == m[2]:
+            raise ValueError(f"{self.module}:oss_bench_variants must be A:B with A in orig|buffered|pooled|rebuilt, B in buffered|pooled|rebuilt and A != B, got {self.oss_bench_variants!r}.")
+        self.power_policy = Params.get(self.module, 'power_policy').strip().lower()
+        if self.power_policy not in ('', 'perf', 'pcore'):
+            raise ValueError(f"{self.module}:power_policy must be empty, 'perf' or 'pcore', got {self.power_policy!r}.")
+        self.vbcs_priority = Params.get(self.module, 'vbcs_priority').strip().lower()
+        if self.vbcs_priority not in ('', 'belownormal', 'abovenormal'):
+            raise ValueError(f"{self.module}:vbcs_priority must be empty, 'belownormal' or 'abovenormal', got {self.vbcs_priority!r}.")
+        self.msbuild_priority = Params.get(self.module, 'msbuild_priority').strip().lower()
+        if self.msbuild_priority not in ('', 'abovenormal'):
+            raise ValueError(f"{self.module}:msbuild_priority must be empty or 'abovenormal', got {self.msbuild_priority!r}.")
+        self.csc_yield = Params.get(self.module, 'csc_yield').strip()
+        if self.csc_yield not in ('0', '1', '2'):
+            raise ValueError(f"{self.module}:csc_yield must be 0, 1 or 2, got {self.csc_yield!r}.")
+        if (self.vbcs_priority or self.msbuild_priority or self.csc_yield != '0') and (self.cpu_bench or self.oss_bench):
+            raise ValueError(f"{self.module}:vbcs_priority, msbuild_priority and csc_yield apply to the Aspire build only; they cannot be combined with cpu_bench or oss_bench.")
+        self.roslyn_log = Params.get(self.module, 'roslyn_log') == '1'
+        self.codegen_release = Params.get(self.module, 'codegen_release') == '1'
+        if self.codegen_release and (self.cpu_bench or self.oss_bench):
+            raise ValueError(f"{self.module}:codegen_release applies to the Aspire build only; it cannot be combined with cpu_bench or oss_bench.")
+        drive = Params.get(self.module, 'workload_drive').strip()
+        if drive:
+            match = re.fullmatch(r'([A-Za-z]):?\\?', drive)
+            if not match:
+                raise ValueError(f"{self.module}:workload_drive must be a DUT drive letter such as 'E:', got {drive!r}.")
+            drive = match[1].upper() + ":"
+            if drive == ntpath.splitdrive(self.dut_exec_path)[0].upper():
+                drive = ""
+        self.drive_arg = f" -WorkloadDrive {drive}" if drive else ""
+        prep_suffix = self.prep_version + (f"_{drive[0]}" if drive else "")
 
         self.target = f"{self.dut_exec_path}\\{self.resources}"
 
@@ -39,16 +111,16 @@ class NetAspire(core.app_scenario.Scenario):
         self._upload(f"scenarios\\windows\\{self.module}\\{self.resources}", self.dut_exec_path)
 
         # Test if already set up
-        if self.checkPrepStatus([self.module + self.prep_version]):
+        if self.checkPrepStatus([self.module + prep_suffix]):
             logging.info("Preparing for first use.")
 
             # Excute prep script
             logging.info("Executing prep, this make take 10-15 minutes...")
             try:
-                self._call(["pwsh", f"{self.target}\\{self.module}_prep.ps1"])
+                self._call(["pwsh", f"{self.target}\\{self.module}_prep.ps1{self.drive_arg}"])
             finally:
                 self._copy_data_from_remote(self.result_dir)
-            self.createPrepStatusControlFile(self.prep_version)
+            self.createPrepStatusControlFile(prep_suffix)
 
         # Call base class setUp() to dump config, call tool callbacks, and start measurment
         core.app_scenario.Scenario.setUp(self)
@@ -56,12 +128,50 @@ class NetAspire(core.app_scenario.Scenario):
 
     def runTest(self):
         start_time = datetime.now().astimezone().isoformat()
-        run_args = " -binlog" if self.binlog else ""
-        if self.defender_exclusion:
+        run_args = self.drive_arg + (" -binlog" if self.binlog else "")
+        if self.defender_exclusion != '0':
             run_args += " -defenderExclusion"
+        if self.defender_exclusion == '2':
+            run_args += " -defenderProcessExclusion"
+        if self.skip_playwright_browser_install:
+            run_args += " -skipPlaywrightBrowserInstall"
+        if self.max_cpu_count > 0:
+            run_args += f" -maxCpuCount {self.max_cpu_count}"
+        if self.build_env:
+            run_args += f" -buildEnv {self.build_env}"
+        if self.power_policy:
+            run_args += f" -powerPolicy {self.power_policy}"
+        priority_classes = {'belownormal': 'BelowNormal', 'abovenormal': 'AboveNormal'}
+        if self.vbcs_priority:
+            run_args += f" -vbcsPriority {priority_classes[self.vbcs_priority]}"
+        if self.msbuild_priority:
+            run_args += f" -msbuildPriority {priority_classes[self.msbuild_priority]}"
+        if self.csc_yield != '0':
+            run_args += " -cscYield " + {'1': 'attribute', '2': 'task'}[self.csc_yield]
+        if self.roslyn_log:
+            run_args += " -roslynLog"
+        if self.codegen_release:
+            run_args += " -codegenRelease"
+        if self.vbcs_patch != '0':
+            run_args += " -vbcsPatch"
+        if self.vbcs_patch == '2':
+            run_args += " -vbcsPatchVariant pooled"
+        if self.vbcs_patch == '3':
+            run_args += " -vbcsPatchVariant rebuilt"
+        if self.cpu_bench:
+            run_args += " -cpuBench"
+        if self.vbcs_shards > 1:
+            run_args += f" -vbcsShards {self.vbcs_shards}"
+        if self.oss_bench:
+            # One call does all repositories and blocks; it can take hours, so lift _call's 30-minute default.
+            logging.info(f"Running OSS bench: {self.oss_bench} ({self.oss_bench_variants}, {self.oss_bench_per_block} builds per block)")
+            self._call(["pwsh", f"{self.target}\\{self.module}_run.ps1 -startTime {start_time}{run_args} -ossBench {self.oss_bench} -ossBenchPerBlock {self.oss_bench_per_block} -ossBenchVariants {self.oss_bench_variants}"], timeout=14400)
+            return
         for i in range(int(self.loops)):
             logging.info(f"Running loop {i + 1}")
-            self._call(["pwsh", f"{self.target}\\{self.module}_run.ps1 -startTime {start_time}{run_args}"])
+            # Restart MSBuild nodes and compiler servers before the first (warm-up) loop so they run with this study's settings.
+            first_loop_args = " -shutdownBuildServers" if i == 0 else ""
+            self._call(["pwsh", f"{self.target}\\{self.module}_run.ps1 -startTime {start_time}{run_args}{first_loop_args}"])
 
 
     def tearDown(self):
@@ -70,7 +180,7 @@ class NetAspire(core.app_scenario.Scenario):
         core.app_scenario.Scenario.tearDown(self)
 
         logging.info("Executing teardown script.")
-        self._call(["pwsh", f"{self.target}\\{self.module}_teardown.ps1"])
+        self._call(["pwsh", f"{self.target}\\{self.module}_teardown.ps1{self.drive_arg}"])
 
 
     def kill(self):

@@ -7,9 +7,22 @@ METRICS_FILE="$LOG_DIR/mac_net_aspire_results.csv"
 LOG_FILE="$LOG_DIR/mac_net_aspire_run.log"
 
 BINLOG_ENABLED=0
-if [ "$1" = "--binlog" ]; then
-    BINLOG_ENABLED=1
-fi
+MAX_CPU_COUNT=0
+BUILD_ENV=""
+SHUTDOWN_BUILD_SERVERS=0
+VBCS_SHARDS=0
+CPU_BENCH=0
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --binlog) BINLOG_ENABLED=1 ;;
+        --max-cpu-count) MAX_CPU_COUNT="$2"; shift ;;
+        --build-env) BUILD_ENV="$2"; shift ;;
+        --shutdown-build-servers) SHUTDOWN_BUILD_SERVERS=1 ;;
+        --vbcs-shards) VBCS_SHARDS="$2"; shift ;;
+        --cpu-bench) CPU_BENCH=1 ;;
+    esac
+    shift
+done
 
 # Create log directory if it doesn't exist
 if [ ! -d "$LOG_DIR" ]; then
@@ -131,9 +144,77 @@ if [ ! -f "dotnet.sh" ]; then
 fi
 log "✓ dotnet.sh found"
 
+# ============================================================================
+# Optional: CPU benchmark instead of clean/restore/build (experiment)
+# ============================================================================
+if [ "$CPU_BENCH" -eq 1 ]; then
+    # Same IL and .NET runtime as on Windows; the roslyn kernel compiles in memory with the repo SDK's Roslyn.
+    BENCH_DLL="$(cd "$(dirname "$0")" && pwd)/cpu_bench/CpuBench.dll"
+    DOTNET_LOCAL="$BIN_DIR/.dotnet/dotnet"
+    if [ ! -f "$BENCH_DLL" ] || [ ! -x "$DOTNET_LOCAL" ]; then
+        log " ERROR - CPU benchmark or repo-local dotnet not found: $BENCH_DLL $DOTNET_LOCAL"
+        exit 1
+    fi
+    ROSLYN_DIR="$BIN_DIR/.dotnet/sdk/$("$DOTNET_LOCAL" --version)/Roslyn/bincore"
+    log "-- CPU benchmark: $DOTNET_LOCAL $BENCH_DLL --roslyn $ROSLYN_DIR"
+    BENCH_LOG="$LOG_DIR/mac_net_aspire_cpubench.log"
+    "$DOTNET_LOCAL" "$BENCH_DLL" --roslyn "$ROSLYN_DIR" --csv "$METRICS_FILE" > "$BENCH_LOG" 2>&1
+    BENCH_EXIT=$?
+    while IFS= read -r line; do log "$line"; done < "$BENCH_LOG"
+    if [ "$BENCH_EXIT" -ne 0 ]; then
+        log " ERROR - CPU benchmark failed with exit code $BENCH_EXIT"
+        exit 1
+    fi
+    exit 0
+fi
+
 # Increase Playwright browser download timeout (default is too short for slow CDN)
 export PLAYWRIGHT_DOWNLOAD_CONNECTION_TIMEOUT=300000
 log "-- Set PLAYWRIGHT_DOWNLOAD_CONNECTION_TIMEOUT=300000 (5 minutes)"
+
+# ============================================================================
+# Optional: build environment and build server restart (experiment)
+# ============================================================================
+if [ -n "$BUILD_ENV" ]; then
+    OLD_IFS="$IFS"; IFS=','
+    for pair in $BUILD_ENV; do
+        export "$pair"
+        log "-- Build environment: $pair"
+    done
+    IFS="$OLD_IFS"
+fi
+if [ "$VBCS_SHARDS" -gt 1 ]; then
+    SHARD_TARGETS="$(cd "$(dirname "$0")" && pwd)/vbcs_shards.targets"
+    if [ ! -f "$SHARD_TARGETS" ]; then
+        log " ERROR - Compiler server shard targets not found: $SHARD_TARGETS"
+        exit 1
+    fi
+    # vbcs_shards.targets sets SharedCompilationId (the compiler server pipe name) from a stable hash of the
+    # project name, so compilations are spread over this many VBCSCompiler processes.
+    export CustomAfterMicrosoftCommonTargets="$SHARD_TARGETS"
+    export NET_ASPIRE_VBCS_SHARDS="$VBCS_SHARDS"
+    # build-server shutdown cannot reach shard servers and process listing does not see them under the HOBL agent,
+    # so the first loop of a run picks a new pipe-name tag: each run starts its own shard servers with this run's
+    # environment, like the default server after build-server shutdown. Later loops reuse the tag.
+    VBCS_TAG_FILE="/Users/Shared/hobl_bin/mac_net_aspire_vbcs_tag"
+    if [ "$SHUTDOWN_BUILD_SERVERS" -eq 1 ] || [ ! -f "$VBCS_TAG_FILE" ]; then
+        date +%s > "$VBCS_TAG_FILE"
+    fi
+    export NET_ASPIRE_VBCS_TAG="$(cat "$VBCS_TAG_FILE")-"
+    log "-- Compiler server shards: $VBCS_SHARDS, pipe names net-aspire-vbcs-${NET_ASPIRE_VBCS_TAG}N (CustomAfterMicrosoftCommonTargets=$SHARD_TARGETS)"
+fi
+if [ "$SHUTDOWN_BUILD_SERVERS" -eq 1 ]; then
+    # MSBuild nodes and VBCSCompiler outlive a build; restart them so they start with this run's environment.
+    log "-- Shutting down MSBuild nodes and compiler servers"
+    ./dotnet.sh build-server shutdown >> "$LOG_FILE" 2>&1
+    # build-server shutdown only reaches the compiler server on the default pipe name; stop servers left by
+    # --vbcs-shards runs, which use their own pipe names.
+    if pgrep -f 'VBCSCompiler.dll' > /dev/null 2>&1; then
+        log "   Stopping $(pgrep -f 'VBCSCompiler.dll' | wc -l | tr -d ' ') remaining VBCSCompiler process(es)"
+        pkill -f 'VBCSCompiler.dll'
+        sleep 1
+    fi
+fi
 
 # ============================================================================
 # Clean phase (not timed)
@@ -155,6 +236,10 @@ log "-- net_aspire restore ended"
 # Build phase (timed)
 # ============================================================================
 set -- build Aspire.slnx --no-restore
+if [ "$MAX_CPU_COUNT" -gt 0 ]; then
+    set -- "$@" "-maxcpucount:$MAX_CPU_COUNT"
+    log "-- MSBuild worker nodes limited to $MAX_CPU_COUNT"
+fi
 if [ "$BINLOG_ENABLED" -eq 1 ]; then
     BINLOG_FILE="$LOG_DIR/mac_net_aspire_build_$(date +%Y%m%d_%H%M%S)_$$.binlog"
     set -- "$@" "/bl:$BINLOG_FILE"
@@ -175,6 +260,7 @@ check_status "Building .NET Aspire"
 parse_time_output "$LOG_DIR/mac_net_aspire_build_time.log" "build"
 
 log "-- net_aspire build ended"
+log "-- VBCSCompiler processes after build: $(ps -axww -o command= 2>/dev/null | grep -c '[V]BCSCompiler')"
 
 # ============================================================================
 # Calculate scenario_runtime and save metrics
