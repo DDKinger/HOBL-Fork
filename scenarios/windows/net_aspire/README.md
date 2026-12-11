@@ -108,8 +108,9 @@ dotnet build Aspire.slnx --no-restore
   BelowNormal); after build 1 still running, 1 of them at BelowNormal`. MSBuild keeps only Normal or BelowNormal worker
   nodes for reuse, so with `msbuild_priority=abovenormal` the worker nodes exit after every build and each loop starts new
   ones (only the MSBuild server is reused); `vbcs_priority=belownormal` gives MSBuild the same lead over the compiler and
-  keeps node reuse. Without the options, processes left changed by an earlier run are reset to Normal at run start
-  (logged only if there were any). No re-prep needed.
+  keeps node reuse. `vbcs_priority=abovenormal` does the opposite: compilations, often on the critical path, are not
+  preempted by other build work (belownormal made the N1X build about 5 s slower). Without the options, processes left
+  changed by an earlier run are reset to Normal at run start (logged only if there were any). No re-prep needed.
 - Experiment: `net_aspire:csc_yield=2` lets the C# compile task yield its MSBuild node while the compiler server
   compiles, so the node can build other projects meanwhile. SDK 11 defines `$(YieldDuringToolExecution)=true` but no
   task passes it. `csc_yield=1` only adds `YieldDuringToolExecution="true"` to the `<Csc>` task in the active SDK's
