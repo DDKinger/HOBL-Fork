@@ -205,6 +205,16 @@ function Set-GlobalJson([string]$repoDir, [string]$slnFull, [string]$ver) {
     }
 }
 
+function Set-Fixups($r, [string]$repoDir) {
+    # repos.json "fixups": [{ "file": ..., "find": ..., "replace": ... }] - plain-text edits so a pinned commit builds
+    # with this SDK (e.g. newer analyzers flag code that the repo's own config makes an error).
+    foreach ($f in @($r.fixups | Where-Object { $_ })) {
+        $path = Join-Path $repoDir $f.file
+        $t = Get-Content $path -Raw
+        if ($t.Contains($f.find)) { Set-Content $path $t.Replace($f.find, $f.replace) -NoNewline -Encoding utf8; Log "  fixup: $($f.file): '$($f.find)' -> '$($f.replace)'" }
+    }
+}
+
 function Set-NuGetMirror([string]$repoDir) {
     if (-not $NuGetMirror) { return }
     foreach ($f in Get-ChildItem $repoDir -Recurse -File -Filter nuget.config -ErrorAction SilentlyContinue) {
@@ -260,6 +270,7 @@ try {
             if (-not (Test-Path $slnFull)) { throw "Solution not found: $slnFull" }
             Set-GlobalJson $dir $slnFull $sdkVer
             Set-NuGetMirror $dir
+            Set-Fixups $r $dir
             Push-Location (Split-Path $slnFull -Parent)
             try {
                 $restoreLog = Join-Path $logDir "$($r.name)_restore.log"

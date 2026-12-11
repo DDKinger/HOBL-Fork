@@ -1,9 +1,11 @@
 [
   { "name": "Polly", "url": "https://github.com/App-vNext/Polly.git", "sha": "b10be127a2645fc59655c6df594f8ea1620b5419", "date": "2026-12-08", "sln": "Polly.slnx" },
-  { "name": "jellyfin", "url": "https://github.com/jellyfin/jellyfin.git", "sha": "42f1b8433a97257ae4dd6cc15a64dbad644e4a7f", "date": "2026-12-10", "sln": "Jellyfin.slnx" },
+  { "name": "jellyfin", "url": "https://github.com/jellyfin/jellyfin.git", "sha": "42f1b8433a97257ae4dd6cc15a64dbad644e4a7f", "date": "2026-12-10", "sln": "Jellyfin.slnx",
+    "fixups": [ { "file": ".editorconfig", "find": "dotnet_diagnostic.CA1860.severity = error", "replace": "dotnet_diagnostic.CA1860.severity = warning" } ],
+    "note": "the repo makes CA1860 an error; SDK 11 analyzers find 14 new cases" },
   { "name": "eShop", "url": "https://github.com/dotnet/eShop.git", "sha": "f75cb1d7f56b6a65dbe0eb578a3e8317a542d6bd", "date": "2026-11-30", "sln": "eShop.Web.slnf", "note": "the .slnf leaves out the MAUI apps, which need workloads" },
   { "name": "npgsql", "url": "https://github.com/npgsql/npgsql.git", "sha": "dee1c6f383138ddf0e43d7674b5b4343df09a86c", "date": "2026-12-05", "sln": "Npgsql.slnx" },
-  { "name": "orleans", "url": "https://github.com/dotnet/orleans.git", "sha": "0740b28ae89dda7f3f3de08d28cf19e117da3ae0", "date": "2026-12-08", "sln": "Orleans.slnx" },
+  { "name": "orleans", "url": "https://github.com/dotnet/orleans.git", "sha": "0740b28ae89dda7f3f3de08d28cf19e117da3ae0", "date": "2026-12-08", "sln": "Orleans.slnx", "note": "needs LongPathsEnabled=1: source-generator outputs under obj\\generated reach ~330 chars (MSB3030 otherwise)" },
   { "name": "semantic-kernel", "url": "https://github.com/microsoft/semantic-kernel.git", "sha": "954afe44d3588ff3da2b82e649fcf7eb6f991dea", "date": "2026-12-08", "sln": "dotnet/SK-dotnet.slnx" },
   { "name": "MassTransit", "url": "https://github.com/MassTransit/MassTransit.git", "sha": "d9f61f764c802785cc9a4be92547d8f5b63018d4", "date": "2026-10-10", "sln": "MassTransit.sln" },
   { "name": "OrchardCore", "url": "https://github.com/OrchardCMS/OrchardCore.git", "sha": "245e8155137389d20ae5624ae020ace1e00d357f", "date": "2026-12-10", "sln": "OrchardCore.slnx" }
