@@ -92,6 +92,13 @@ if (Test-Path $vbcsStateFile) {
     $target, $originalHash = (Get-Content $vbcsStateFile -Raw).Trim() -split "`t"
     "-- Restoring the SDK's original VBCSCompiler.dll: $target" | log
     dotnet build-server shutdown 2>&1 | Out-Null
+    # Compiler servers started for -vbcsShards pipe names are not reached by build-server shutdown and keep the DLL open.
+    $servers = @(Get-Process -Name VBCSCompiler -ErrorAction SilentlyContinue)
+    if ($servers.Count -gt 0) {
+        "   Stopping $($servers.Count) remaining VBCSCompiler process(es)" | log
+        $servers | Stop-Process -Force -ErrorAction SilentlyContinue
+        $servers | ForEach-Object { $_.WaitForExit(10000) | Out-Null }
+    }
     try {
         Copy-Item $vbcsBackupFile $target -Force -ErrorAction Stop
         if ((Get-FileHash $target -Algorithm SHA256).Hash -eq $originalHash) {
