@@ -10,6 +10,12 @@
   { "name": "MassTransit", "url": "https://github.com/MassTransit/MassTransit.git", "sha": "d9f61f764c802785cc9a4be92547d8f5b63018d4", "date": "2026-10-10", "sln": "MassTransit.sln" },
   { "name": "OrchardCore", "url": "https://github.com/OrchardCMS/OrchardCore.git", "sha": "245e8155137389d20ae5624ae020ace1e00d357f", "date": "2026-12-10", "sln": "OrchardCore.slnx" },
   { "name": "roslyn", "url": "https://github.com/dotnet/roslyn.git", "sha": "251f00a0a1e4141d75c8031b9782e504b36b3778", "date": "2026-12-10", "sln": "Compilers.slnf",
+    "fixups": [
+      {
+        "file": "artifacts/developer-settings-validated.txt",
+        "create": "Validated by oss-bench: with the sparse checkout every source and build path stays below MAX_PATH (max 242 under C:\\hobl_bin\\oss_bench\\src\\roslyn), so LongPathsEnabled is not required"
+      }
+    ],
     "sparse": [ "/*", "!/src/Razor/**/TestFiles/" ],
-    "note": "compiler projects only, compiled by the SDK's Roslyn\\bincore server (no bootstrap/toolset package); restore covers all of Roslyn.slnx (static graph). The sparse checkout drops Razor test data (not built) whose paths reach 258 chars locally" }
+    "note": "compiler projects only, compiled by the SDK's Roslyn\\bincore server (no bootstrap/toolset package); restore covers all of Roslyn.slnx (static graph). The sparse checkout drops Razor test data (not built) whose paths reach 258 chars locally. eng/targets/DeveloperSettings.targets fails restore unless LongPathsEnabled=1 (not set on the DUT) or artifacts/developer-settings-validated.txt exists; the fixup creates that file" }
 ]

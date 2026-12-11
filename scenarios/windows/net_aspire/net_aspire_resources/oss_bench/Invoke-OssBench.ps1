@@ -229,9 +229,18 @@ function Set-GlobalJson([string]$repoDir, [string]$slnFull, [string]$ver) {
 
 function Set-Fixups($r, [string]$repoDir) {
     # repos.json "fixups": [{ "file": ..., "find": ..., "replace": ... }] - plain-text edits so a pinned commit builds
-    # with this SDK (e.g. newer analyzers flag code that the repo's own config makes an error).
+    # with this SDK (e.g. newer analyzers flag code that the repo's own config makes an error);
+    # [{ "file": ..., "create": "<content>" }] creates the file if it does not exist.
     foreach ($f in @($r.fixups | Where-Object { $_ })) {
         $path = Join-Path $repoDir $f.file
+        if ($null -ne $f.create) {
+            if (-not (Test-Path $path)) {
+                New-Item -ItemType Directory -Force (Split-Path $path -Parent) | Out-Null
+                Set-Content $path $f.create -Encoding utf8
+                Log "  fixup: created $($f.file)"
+            }
+            continue
+        }
         $t = Get-Content $path -Raw
         if ($t.Contains($f.find)) { Set-Content $path $t.Replace($f.find, $f.replace) -NoNewline -Encoding utf8; Log "  fixup: $($f.file): '$($f.find)' -> '$($f.replace)'" }
     }
