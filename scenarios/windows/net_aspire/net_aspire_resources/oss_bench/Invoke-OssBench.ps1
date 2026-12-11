@@ -187,6 +187,14 @@ function Sync-Repo($r) {
         git -C $dir remote add origin $r.url
     }
     git -C $dir config core.longpaths true
+    # repos.json "sparse": gitignore-style patterns for a non-cone sparse checkout, e.g. to leave out test data that the
+    # solution does not build and whose paths would exceed MAX_PATH under the longer lab root (no long-path support).
+    if ($r.sparse) {
+        git -C $dir sparse-checkout set --no-cone @($r.sparse)
+        if ($LASTEXITCODE) { throw "git sparse-checkout failed for $($r.name)" }
+    } elseif ((git -C $dir config --get core.sparseCheckout) -eq 'true') {
+        git -C $dir sparse-checkout disable
+    }
     $head = git -C $dir rev-parse HEAD 2>$null
     if ($head -ne $r.sha) {
         Log "Fetching $($r.name) @ $($r.sha.Substring(0, 12))"

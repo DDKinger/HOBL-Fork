@@ -111,6 +111,36 @@ if (Test-Path $vbcsStateFile) {
     }
 }
 
+# Safety net: restore the SDK's Microsoft.CSharp.Core.targets patched by a net_aspire_run.ps1 -cscYield run, and remove
+# the HoblYieldingCsc.dll that -cscYield task copies next to it.
+$cscYieldStateFile = "$scriptDrive\hobl_bin\net_aspire_csc_yield.txt"
+$cscYieldBackupFile = "$scriptDrive\hobl_bin\net_aspire_csc_yield_original.targets"
+if (Test-Path $cscYieldStateFile) {
+    $target, $originalHash = (Get-Content $cscYieldStateFile -Raw).Trim() -split "`t"
+    "-- Restoring the SDK's original Microsoft.CSharp.Core.targets: $target" | log
+    # The MSBuild server and nodes keep imported targets cached (and HoblYieldingCsc.dll loaded); stop them first.
+    dotnet build-server shutdown 2>&1 | Out-Null
+    try {
+        Copy-Item $cscYieldBackupFile $target -Force -ErrorAction Stop
+        $taskDll = Join-Path (Split-Path $target -Parent) "HoblYieldingCsc.dll"
+        for ($i = 0; Test-Path $taskDll; $i++) {
+            try {
+                Remove-Item $taskDll -Force -ErrorAction Stop
+            } catch {
+                if ($i -ge 20) { throw }
+                Start-Sleep -Milliseconds 500
+            }
+        }
+        if ((Get-FileHash $target -Algorithm SHA256).Hash -eq $originalHash) {
+            Remove-Item $cscYieldStateFile, $cscYieldBackupFile -Force
+        } else {
+            " ERROR - Restored Microsoft.CSharp.Core.targets does not match the original hash: $target" | log
+        }
+    } catch {
+        " ERROR - Failed to restore $target : $($_.Exception.Message)" | log
+    }
+}
+
 $aspireDir = & "$PSScriptRoot\net_aspire_workload.ps1" -WorkloadDrive $WorkloadDrive -ErrorAction Stop
 if (Test-Path $aspireDir) {
     "-- Cleaning Aspire build artifacts" | log

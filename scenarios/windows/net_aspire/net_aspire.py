@@ -29,12 +29,16 @@ class NetAspire(core.app_scenario.Scenario):
     Params.setDefault(module, 'max_cpu_count', '0', desc="Experiment: limit MSBuild worker nodes for the timed build (-maxcpucount:N). 0 = MSBuild default (one node per logical CPU).")
     Params.setDefault(module, 'build_env', '', desc="Experiment: comma-separated NAME=VALUE environment variables for clean/restore/build, e.g. DOTNET_ThreadPool_UnfairSemaphoreSpinLimit=0. Build servers are restarted before the first loop so they pick the values up.")
     Params.setDefault(module, 'vbcs_patch', '0', desc="Experiment: swap in a patched SDK 11.0.100 compiler server (net_aspire_resources\\vbcs_patch) whose BuildRequest.ReadAsync reads the whole request before parsing: 1 = into new byte[length] (VBCSCompiler.dll), 2 = into a buffer rented from ArrayPool<byte>.Shared (VBCSCompiler.pooled.dll), 3 = control: the same sources and build without the fix (VBCSCompiler.rebuilt.dll; separates the fix from the rebuild, which is IL-only while the SDK's original is ReadyToRun). The SDK's original file is restored by the next run without this option and by teardown.", valOptions=['0', '1', '2', '3'])
+    Params.setDefault(module, 'roslyn_log', '0', desc="Diagnostics: Roslyn compiler-server client/server logs (RoslynCommandLineLogFile) for every compile, written outside hobl_data while the servers hold them open and copied to hobl_data\\roslynlog after each build (about 27 MB per build). Adds a little overhead; not for timing rows.", valOptions=['0', '1'])
     Params.setDefault(module, 'cpu_bench', '0', desc="Experiment: run the CPU benchmark (net_aspire_resources\\cpu_bench, same IL as on macOS) in each loop instead of clean/restore/build.", valOptions=['0', '1'])
     Params.setDefault(module, 'vbcs_shards', '0', desc="Experiment: spread compilations over N compiler servers (VBCSCompiler processes) instead of one, by setting SharedCompilationId from a hash of the project name (net_aspire_resources\\vbcs_shards.targets). 0 or 1 = one shared server (default).")
     Params.setDefault(module, 'oss_bench', '', desc="Experiment: instead of Aspire, A/B-build these open-source repositories (comma-separated names from net_aspire_resources\\oss_bench\\repos.json, e.g. orleans,jellyfin) with the original and the patched (vbcs_patch\\VBCSCompiler.pooled.dll) compiler server, swapped in a private copy of the active .NET SDK in blocks orig,patched,patched,orig. The system install is not modified. Runs once per row (loops is ignored).")
     Params.setDefault(module, 'oss_bench_per_block', '2', desc="Measured builds per block for oss_bench (each block starts with a fresh compiler server and one warm-up build).")
     Params.setDefault(module, 'oss_bench_variants', 'orig:pooled', desc="Compiler servers compared by oss_bench as A:B, from orig (the SDK's own), buffered, pooled, rebuilt (vbcs_patch variants; rebuilt = unpatched control). B cannot be orig.")
     Params.setDefault(module, 'power_policy', '', desc="Experiment: processor power policy for the timed build, restored afterwards. perf = EPP 0, min processor state 100%, no core parking; pcore = perf + schedule threads on performance cores only.", valOptions=['', 'perf', 'pcore'])
+    Params.setDefault(module, 'vbcs_priority', '', desc="Experiment: priority class of the compiler server (VBCSCompiler.exe) during the timed build, set by a watcher in the run script within about 50 ms of the process appearing. belownormal = lower it, so that MSBuild's scheduling and IPC threads do not queue behind compiler threads. Empty = unchanged (processes left changed by an earlier run are reset to Normal).", valOptions=['', 'belownormal'])
+    Params.setDefault(module, 'msbuild_priority', '', desc="Experiment: priority class of the MSBuild processes during the timed build, set like vbcs_priority: the MSBuild server (MSBuild.exe /nodemode:8, which runs the scheduler and the in-proc node in SDK 11), the worker nodes (MSBuild.exe /nodemode:1) and the dotnet build process. abovenormal = raise them. Note: MSBuild reuses only Normal or BelowNormal worker nodes, so raised nodes exit after each build and every loop starts new ones (vbcs_priority=belownormal gives MSBuild the same lead over the compiler and keeps node reuse). Empty = unchanged (processes left changed by an earlier run are reset to Normal).", valOptions=['', 'abovenormal'])
+    Params.setDefault(module, 'csc_yield', '0', desc="Experiment: let the Csc task yield its MSBuild node while compiling, by patching the SDK's Roslyn\\Microsoft.CSharp.Core.targets (build servers are restarted on every change; the original is restored by the next run without this option and by teardown). 1 = YieldDuringToolExecution=\"true\" on the stock Csc task: no effect with the compiler server, because ToolTask only yields while it waits for a csc.exe process. 2 = the same on HoblYieldingCsc (net_aspire_resources\\csc_yield), a Csc subclass that also yields while the compiler server compiles.", valOptions=['0', '1', '2'])
 
 
     def setUp(self):
@@ -72,6 +76,18 @@ class NetAspire(core.app_scenario.Scenario):
         self.power_policy = Params.get(self.module, 'power_policy').strip().lower()
         if self.power_policy not in ('', 'perf', 'pcore'):
             raise ValueError(f"{self.module}:power_policy must be empty, 'perf' or 'pcore', got {self.power_policy!r}.")
+        self.vbcs_priority = Params.get(self.module, 'vbcs_priority').strip().lower()
+        if self.vbcs_priority not in ('', 'belownormal'):
+            raise ValueError(f"{self.module}:vbcs_priority must be empty or 'belownormal', got {self.vbcs_priority!r}.")
+        self.msbuild_priority = Params.get(self.module, 'msbuild_priority').strip().lower()
+        if self.msbuild_priority not in ('', 'abovenormal'):
+            raise ValueError(f"{self.module}:msbuild_priority must be empty or 'abovenormal', got {self.msbuild_priority!r}.")
+        self.csc_yield = Params.get(self.module, 'csc_yield').strip()
+        if self.csc_yield not in ('0', '1', '2'):
+            raise ValueError(f"{self.module}:csc_yield must be 0, 1 or 2, got {self.csc_yield!r}.")
+        if (self.vbcs_priority or self.msbuild_priority or self.csc_yield != '0') and (self.cpu_bench or self.oss_bench):
+            raise ValueError(f"{self.module}:vbcs_priority, msbuild_priority and csc_yield apply to the Aspire build only; they cannot be combined with cpu_bench or oss_bench.")
+        self.roslyn_log = Params.get(self.module, 'roslyn_log') == '1'
         drive = Params.get(self.module, 'workload_drive').strip()
         if drive:
             match = re.fullmatch(r'([A-Za-z]):?\\?', drive)
@@ -121,6 +137,15 @@ class NetAspire(core.app_scenario.Scenario):
             run_args += f" -buildEnv {self.build_env}"
         if self.power_policy:
             run_args += f" -powerPolicy {self.power_policy}"
+        priority_classes = {'belownormal': 'BelowNormal', 'abovenormal': 'AboveNormal'}
+        if self.vbcs_priority:
+            run_args += f" -vbcsPriority {priority_classes[self.vbcs_priority]}"
+        if self.msbuild_priority:
+            run_args += f" -msbuildPriority {priority_classes[self.msbuild_priority]}"
+        if self.csc_yield != '0':
+            run_args += " -cscYield " + {'1': 'attribute', '2': 'task'}[self.csc_yield]
+        if self.roslyn_log:
+            run_args += " -roslynLog"
         if self.vbcs_patch != '0':
             run_args += " -vbcsPatch"
         if self.vbcs_patch == '2':

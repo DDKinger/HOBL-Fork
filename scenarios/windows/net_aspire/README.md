@@ -79,9 +79,44 @@ dotnet build Aspire.slnx --no-restore
   per-build results are in `hobl_data\oss_bench\<run>.ndjson`, per-repo means in the metrics CSV (`<repo>_orig`,
   `<repo>_pooled`). Clones, the SDK copy and build outputs stay in `hobl_bin\oss_bench` for later rows (source:
   DevHeavyOpt `tools/oss-bench`).
+- Diagnostics: `net_aspire:roslyn_log=1` sets `RoslynCommandLineLogFile` so the compiler-server client (Csc task) and the
+  servers write timestamped per-request logs (`server.<pid>.log`) to `<drive>\hobl_bin\net_aspire_roslynlog`; they are copied to
+  `hobl_data\roslynlog` after each build (the servers keep them open, which HOBL's upload cannot read). About 27 MB per build;
+  parse with DevHeavyOpt `tools/analysis/roslyn/server-log/parse_server_log.py`. Not for timing rows.
 - `net_aspire:skip_playwright_browser_install=1` adds `-p:InstallBrowsersForPlaywright=false` to
   the timed build, matching microsoft/aspire#22815. The default `0` keeps the Aspire v17.0.0
   local Windows behavior, which runs the Playwright browser installer after build. No re-prep needed.
 - Experiment: `net_aspire:max_cpu_count=N` (and `mac_net_aspire:max_cpu_count=N` on macOS) adds
   `-maxcpucount:N` to the timed build to limit MSBuild worker nodes. The default `0` keeps the
   MSBuild default of one node per logical CPU. No re-prep needed.
+- Experiment: `net_aspire:vbcs_priority=belownormal` and/or `net_aspire:msbuild_priority=abovenormal` change process
+  priority classes for the timed build, to test whether MSBuild's scheduling and IPC threads queue behind compiler
+  threads. A watcher thread in the run script polls the process list every 50 ms (`EnumProcesses`, about 1-2 ms per
+  poll) and sets each new matching process of the active dotnet install once: `VBCSCompiler.exe`, resp. every
+  `MSBuild.exe` plus the `dotnet build` process. In SDK 11 `dotnet build` hands the build to the MSBuild server
+  (`MSBuild.exe /nodemode:8`, the scheduler and in-proc node 1), which starts the worker nodes (`MSBuild.exe
+  /nodemode:1`); the `dotnet` process is then only its client (it runs the scheduler only if the server is off). The
+  watcher is needed because an above-normal priority class is not inherited by child processes. The run log shows one
+  line per rule, e.g. `-- Process priority: VBCSCompiler -> BelowNormal for 5 process(es) (PIDs ...; 0 already
+  BelowNormal); after build 1 still running, 1 of them at BelowNormal`. MSBuild keeps only Normal or BelowNormal worker
+  nodes for reuse, so with `msbuild_priority=abovenormal` the worker nodes exit after every build and each loop starts new
+  ones (only the MSBuild server is reused); `vbcs_priority=belownormal` gives MSBuild the same lead over the compiler and
+  keeps node reuse. Without the options, processes left changed by an earlier run are reset to Normal at run start
+  (logged only if there were any). No re-prep needed.
+- Experiment: `net_aspire:csc_yield=2` lets the C# compile task yield its MSBuild node while the compiler server
+  compiles, so the node can build other projects meanwhile. SDK 11 defines `$(YieldDuringToolExecution)=true` but no
+  task passes it. `csc_yield=1` only adds `YieldDuringToolExecution="true"` to the `<Csc>` task in the active SDK's
+  `Roslyn\Microsoft.CSharp.Core.targets`; that has no effect with the compiler server, because `ToolTask` yields only
+  while it waits for a tool process it started, and `ManagedCompiler.ExecuteTool` sends the compilation to VBCSCompiler
+  without one (only csc.exe fallbacks yield). `csc_yield=2` puts the same attribute on `HoblYieldingCsc`
+  (`net_aspire_resources\csc_yield`: source, project and the DLL built against SDK 11.0.100), a `Csc` subclass that
+  yields around its whole `ExecuteTool` and pins its `TaskEnvironment` (project directory and environment) meanwhile,
+  because the requests that MSBuild runs on the yielded node change the process-wide current directory. The run script
+  backs up the targets file to `hobl_bin` (`net_aspire_csc_yield.txt` records the path and original SHA256), patches it
+  (for `2` also adding a `UsingTask` and copying `HoblYieldingCsc.dll` next to it) and restarts the build servers
+  whenever the file changes, since MSBuild caches imported targets. The next run without the option and teardown
+  restore the original (hash-checked) and remove the DLL; every run logs the file's state and SHA256. MSBuild stops
+  scheduling new requests once executing plus yielded requests reach the node count + 2; `MSBUILDSCHEDULINGUNLIMITED=1`
+  or `MSBUILDNODELIMITOFFSET=N` in `build_env` raise that limit. No re-prep needed.
+- `net_aspire:build_env=MSBUILDNOINPROCNODE=1` (no code change) disables the in-proc node 1, so that no project builds
+  in the MSBuild server process, which then only schedules; checked with SDK 11 (all tasks run on worker nodes 2..N+1).

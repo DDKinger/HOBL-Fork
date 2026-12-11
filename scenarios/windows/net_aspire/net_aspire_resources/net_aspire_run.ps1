@@ -18,6 +18,16 @@ param(
     [switch]$vbcsPatch,
     [ValidateSet("buffered", "pooled", "rebuilt")]
     [string]$vbcsPatchVariant = "buffered",
+    # Priority classes set during the timed build: VBCSCompiler (compiler server), MSBuild (MSBuild server, worker nodes
+    # and the dotnet build process). Empty = unchanged.
+    [ValidateSet("", "Idle", "BelowNormal", "Normal", "AboveNormal", "High")]
+    [string]$vbcsPriority = "",
+    [ValidateSet("", "Idle", "BelowNormal", "Normal", "AboveNormal", "High")]
+    [string]$msbuildPriority = "",
+    # Csc yields its MSBuild node while compiling: attribute (stock Csc task) or task (HoblYieldingCsc). Empty = SDK original.
+    [ValidateSet("", "attribute", "task")]
+    [string]$cscYield = "",
+    [switch]$roslynLog,
     [switch]$cpuBench,
     [string]$ossBench = "",
     [int]$ossBenchPerBlock = 2,
@@ -369,6 +379,397 @@ function applyVbcsPatch {
     }
 }
 
+function shutdownBuildServers {
+    # The MSBuild server, MSBuild nodes and VBCSCompiler outlive a build (and MSBuild keeps imported targets cached).
+    dotnet build-server shutdown 2>&1 | ForEach-Object { "   $_" | log }
+    stopCompilerServers
+}
+
+# -cscYield patches the CoreCompile target in the SDK's Roslyn\Microsoft.CSharp.Core.targets so that the Csc task yields its
+# MSBuild node while compiling and the node can build other projects meanwhile. SDK 11 defines
+# $(YieldDuringToolExecution)=true in Microsoft.Common.CurrentVersion.targets, but no task passes it.
+#   attribute: YieldDuringToolExecution="true" on the Csc task. ToolTask only yields while it waits for a tool process that
+#              it started (HandleToolNotifications), so this yields for csc.exe fallback processes but not while a
+#              compilation runs in the compiler server (VBCSCompiler), i.e. normally never.
+#   task:      the same attribute on HoblYieldingCsc (csc_yield\HoblYieldingCsc.dll, copied next to the targets file), a Csc
+#              subclass that yields around its whole ExecuteTool, including the compiler server request.
+# The original file is backed up here, and "<target>`t<original sha256>" is recorded in the state file so it can be
+# restored by the next run without -cscYield or by the teardown script.
+$cscYieldStateFile = "$scriptDrive\hobl_bin\net_aspire_csc_yield.txt"
+$cscYieldBackupFile = "$scriptDrive\hobl_bin\net_aspire_csc_yield_original.targets"
+$cscYieldTaskFile = "$PSScriptRoot\csc_yield\HoblYieldingCsc.dll"
+
+# Returns the targets text patched for mode "attribute" or "task"; throws unless it has exactly one <Csc> task.
+function getCscYieldTargets {
+    param([string]$text, [string]$mode)
+    $cscTasks = [regex]::Matches($text, '<Csc\b').Count
+    if ($cscTasks -ne 1) { throw "expected exactly one <Csc> task, found $cscTasks" }
+    if ($text -match 'YieldDuringToolExecution|HoblYieldingCsc') { throw "it already contains YieldDuringToolExecution or HoblYieldingCsc" }
+    if ($mode -eq "attribute") {
+        return ([regex]'<Csc\b').Replace($text, '<Csc YieldDuringToolExecution="true"', 1)
+    }
+    $import = '<Import Project="Microsoft.Managed.Core.targets"/>'
+    $at = $text.IndexOf($import)
+    if ($at -lt 0 -or $text.IndexOf($import, $at + 1) -ge 0 -or [regex]::Matches($text, '</Csc>').Count -ne 1) {
+        throw "expected one $import and one </Csc>"
+    }
+    $newline = if ($text.Contains("`r`n")) { "`r`n" } else { "`n" }
+    $text = $text.Insert($at + $import.Length, "$newline  <UsingTask TaskName=`"Hobl.NetAspire.HoblYieldingCsc`" AssemblyFile=`"`$(MSBuildThisFileDirectory)HoblYieldingCsc.dll`" />")
+    $text = ([regex]'<Csc\b').Replace($text, '<HoblYieldingCsc YieldDuringToolExecution="true"', 1)
+    return $text.Replace('</Csc>', '</HoblYieldingCsc>')
+}
+
+# Returns the -cscYield mode in effect: "" (no patch), "attribute", "task", or "unknown" (changed in another way).
+function getCscYieldMode {
+    param([string]$target)
+    $text = Get-Content $target -Raw
+    $csc = [regex]::Matches($text, '<Csc\b').Count
+    $yieldingCsc = [regex]::Matches($text, '<HoblYieldingCsc\b').Count
+    $attribute = [regex]::Matches($text, 'YieldDuringToolExecution').Count
+    $usingTask = [regex]::Matches($text, '<UsingTask TaskName="Hobl.NetAspire.HoblYieldingCsc"').Count
+    if ($csc -eq 1 -and $yieldingCsc + $attribute + $usingTask -eq 0) { return "" }
+    if ($csc -eq 1 -and $attribute -eq 1 -and $yieldingCsc + $usingTask -eq 0 -and $text.Contains('<Csc YieldDuringToolExecution="true"')) { return "attribute" }
+    if ($csc -eq 0 -and $yieldingCsc -eq 1 -and $attribute -eq 1 -and $usingTask -eq 1 -and $text.Contains('<HoblYieldingCsc YieldDuringToolExecution="true"')) { return "task" }
+    return "unknown"
+}
+
+function restoreCscYield {
+    if (-not (Test-Path $cscYieldStateFile)) { return }
+    $target, $originalHash = (Get-Content $cscYieldStateFile -Raw).Trim() -split "`t"
+    "-- Restoring the SDK's original Microsoft.CSharp.Core.targets (restarting build servers): $target" | log
+    shutdownBuildServers
+    try {
+        Copy-Item $cscYieldBackupFile $target -Force -ErrorAction Stop
+    } catch {
+        " ERROR - Failed to restore $target : $($_.Exception.Message)" | log
+        return
+    }
+    if ((Get-FileHash $target -Algorithm SHA256).Hash -ne $originalHash) {
+        " ERROR - Restored Microsoft.CSharp.Core.targets does not match the original hash: $target" | log
+        return
+    }
+    $taskDll = Join-Path (Split-Path $target -Parent) "HoblYieldingCsc.dll"
+    for ($i = 0; Test-Path $taskDll; $i++) {
+        # MSBuild processes that loaded it may still be exiting.
+        try {
+            Remove-Item $taskDll -Force -ErrorAction Stop
+        } catch {
+            if ($i -ge 20) {
+                " ERROR - Failed to remove $taskDll : $($_.Exception.Message)" | log
+                return
+            }
+            Start-Sleep -Milliseconds 500
+        }
+    }
+    Remove-Item $cscYieldStateFile, $cscYieldBackupFile -Force
+}
+
+function applyCscYield {
+    param([string]$target, [string]$mode)
+    if (-not (Test-Path $target)) {
+        " ERROR - Microsoft.CSharp.Core.targets not found in the SDK: $target" | log
+        Exit 1
+    }
+    $taskDll = Join-Path (Split-Path $target -Parent) "HoblYieldingCsc.dll"
+    if ($mode -eq "task" -and -not (Test-Path $cscYieldTaskFile)) {
+        " ERROR - HoblYieldingCsc.dll not found: $cscYieldTaskFile" | log
+        Exit 1
+    }
+    if (Test-Path $cscYieldStateFile) {
+        $recordedTarget, $originalHash = (Get-Content $cscYieldStateFile -Raw).Trim() -split "`t"
+        $current = if ($recordedTarget -eq $target) { getCscYieldMode $target } else { "other SDK" }
+        if ($current -eq $mode -and ($mode -ne "task" -or ((Test-Path $taskDll) -and
+                (Get-FileHash $taskDll -Algorithm SHA256).Hash -eq (Get-FileHash $cscYieldTaskFile -Algorithm SHA256).Hash))) {
+            # Patched by an earlier loop, which restarted the build servers.
+            return
+        }
+        if ($current -in "other SDK", "attribute", "task") {
+            # Patched for another SDK or mode: put the original back first.
+            restoreCscYield
+        } elseif ((Get-FileHash $target -Algorithm SHA256).Hash -eq $originalHash) {
+            # The original was put back outside of net_aspire: patch it again.
+            Remove-Item $cscYieldStateFile, $cscYieldBackupFile -Force
+        } else {
+            " ERROR - $target changed since net_aspire patched it (SDK repaired or updated?); not restoring the stale backup $cscYieldBackupFile" | log
+            Exit 1
+        }
+        if (Test-Path $cscYieldStateFile) {
+            " ERROR - Could not restore the Microsoft.CSharp.Core.targets recorded in $cscYieldStateFile" | log
+            Exit 1
+        }
+    }
+    try {
+        $patched = getCscYieldTargets ([IO.File]::ReadAllText($target)) $mode
+    } catch {
+        " ERROR - -cscYield cannot patch $target : $($_.Exception.Message)" | log
+        Exit 1
+    }
+    "-- Patching the Csc task to yield its MSBuild node while compiling ($mode, restarting build servers): $target" | log
+    shutdownBuildServers
+    # Record before patching so an interrupted run can still be restored.
+    try {
+        Copy-Item $target $cscYieldBackupFile -Force -ErrorAction Stop
+    } catch {
+        " ERROR - Failed to back up $target : $($_.Exception.Message)" | log
+        Exit 1
+    }
+    Set-Content -Path $cscYieldStateFile -Value "$target`t$((Get-FileHash $target -Algorithm SHA256).Hash)" -Encoding utf8 -NoNewline
+    try {
+        if ($mode -eq "task") {
+            Copy-Item $cscYieldTaskFile $taskDll -Force -ErrorAction Stop
+        }
+        $bytes = [IO.File]::ReadAllBytes($target)
+        $bom = $bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF
+        [IO.File]::WriteAllText($target, $patched, [Text.UTF8Encoding]::new($bom))
+        $xml = [xml](Get-Content $target -Raw)
+        $taskName = if ($mode -eq "task") { "HoblYieldingCsc" } else { "Csc" }
+        $tasks = @($xml.GetElementsByTagName($taskName))
+        if ($tasks.Count -ne 1 -or $tasks[0].GetAttribute('YieldDuringToolExecution') -ne 'true' -or (getCscYieldMode $target) -ne $mode) {
+            throw "the patched file has no <$taskName YieldDuringToolExecution=`"true`"> task"
+        }
+    } catch {
+        " ERROR - Failed to patch $target : $($_.Exception.Message)" | log
+        restoreCscYield
+        Exit 1
+    }
+}
+
+# -vbcsPriority / -msbuildPriority: while the timed build runs, a background thread polls the process list every 50 ms
+# (EnumProcesses plus a look at new PIDs only: 1-2 ms per poll during a build, where one Get-Process call costs over 10 ms)
+# and sets the priority class of each new matching process once. A priority class above Normal is not inherited by child
+# processes, so the worker nodes that a raised MSBuild server starts are handled one by one. Only executables under the
+# active dotnet install are matched.
+function addPriorityWatcherType {
+    if ('HoblPriorityWatcher' -as [type]) { return }
+    Add-Type -ErrorAction Stop -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+
+public sealed class HoblPriorityWatcher
+{
+    public sealed class Rule { public string Label, ImageName, Priority; public int ParentPid; }
+    public sealed class Change { public string Label, Before, Error; public int Pid; }
+
+    const int PROCESS_SET_INFORMATION = 0x0200, PROCESS_QUERY_LIMITED_INFORMATION = 0x1000, STILL_ACTIVE = 259;
+    [DllImport("psapi.dll")] static extern bool EnumProcesses([Out] int[] ids, int size, out int needed);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr OpenProcess(int access, bool inherit, int pid);
+    [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern bool QueryFullProcessImageNameW(IntPtr handle, int flags, StringBuilder name, ref int size);
+    [DllImport("kernel32.dll")] static extern bool GetExitCodeProcess(IntPtr handle, out int code);
+    [DllImport("kernel32.dll")] static extern int GetPriorityClass(IntPtr handle);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool SetPriorityClass(IntPtr handle, int priorityClass);
+    [DllImport("ntdll.dll")] static extern int NtQueryInformationProcess(IntPtr handle, int infoClass, [Out] IntPtr[] info, int size, out int returned);
+
+    static readonly string[] ClassNames = { "Idle", "BelowNormal", "Normal", "AboveNormal", "High", "RealTime" };
+    static readonly int[] ClassValues = { 0x40, 0x4000, 0x20, 0x8000, 0x80, 0x100 };
+
+    public readonly List<Rule> Rules = new List<Rule>();
+    public int Polls;
+    public double FirstPollMs, TotalPollMs, MaxPollMs;
+    readonly string _pathPrefix;
+    readonly int _intervalMs;
+    readonly List<Change> _changes = new List<Change>();
+    readonly HashSet<int> _seen = new HashSet<int>(), _current = new HashSet<int>();
+    readonly ManualResetEvent _stop = new ManualResetEvent(false);
+    int[] _ids = new int[4096];
+    Thread _thread;
+
+    public HoblPriorityWatcher(string pathPrefix, int intervalMs)
+    {
+        _pathPrefix = pathPrefix.TrimEnd('\\') + "\\";
+        _intervalMs = intervalMs;
+    }
+
+    // parentPid != 0: only direct child processes of that process.
+    public void AddRule(string label, string imageName, string priority, int parentPid)
+    {
+        ClassValue(priority);
+        Rules.Add(new Rule { Label = label, ImageName = imageName, Priority = priority, ParentPid = parentPid });
+    }
+
+    public List<Change> Changes { get { lock (_changes) { return new List<Change>(_changes); } } }
+
+    public void Start()
+    {
+        FirstPollMs = Poll(); // processes that already exist are handled before the build starts
+        _thread = new Thread(() =>
+        {
+            while (!_stop.WaitOne(_intervalMs))
+            {
+                double ms = Poll();
+                Polls++;
+                TotalPollMs += ms;
+                if (ms > MaxPollMs) MaxPollMs = ms;
+            }
+        });
+        _thread.IsBackground = true;
+        _thread.Priority = ThreadPriority.AboveNormal;
+        _thread.Start();
+    }
+
+    public void Stop()
+    {
+        _stop.Set();
+        if (_thread != null) _thread.Join();
+    }
+
+    // Priority class of a running process, or null if it has exited.
+    public static string CurrentPriority(int pid)
+    {
+        IntPtr handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+        if (handle == IntPtr.Zero) return null;
+        try
+        {
+            int code;
+            return GetExitCodeProcess(handle, out code) && code == STILL_ACTIVE ? ClassName(GetPriorityClass(handle)) : null;
+        }
+        finally { CloseHandle(handle); }
+    }
+
+    // Returns the time taken in ms.
+    double Poll()
+    {
+        var watch = Stopwatch.StartNew();
+        int needed;
+        while (true)
+        {
+            if (!EnumProcesses(_ids, _ids.Length * 4, out needed)) return watch.Elapsed.TotalMilliseconds;
+            if (needed < _ids.Length * 4) break;
+            _ids = new int[_ids.Length * 2];
+        }
+        _current.Clear();
+        for (int i = 0; i < needed / 4; i++)
+        {
+            _current.Add(_ids[i]);
+            if (_seen.Add(_ids[i])) Check(_ids[i]);
+        }
+        _seen.IntersectWith(_current); // forget exited processes, so that a reused PID is checked again
+        return watch.Elapsed.TotalMilliseconds;
+    }
+
+    void Check(int pid)
+    {
+        IntPtr handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+        if (handle == IntPtr.Zero) return; // exited, or a system or other user's process
+        try
+        {
+            var path = new StringBuilder(1024);
+            int size = path.Capacity;
+            if (!QueryFullProcessImageNameW(handle, 0, path, ref size)) return;
+            string image = path.ToString();
+            if (!image.StartsWith(_pathPrefix, StringComparison.OrdinalIgnoreCase)) return;
+            string name = Path.GetFileName(image);
+            foreach (var rule in Rules)
+            {
+                if (!string.Equals(name, rule.ImageName, StringComparison.OrdinalIgnoreCase)) continue;
+                if (rule.ParentPid != 0 && ParentPid(handle) != rule.ParentPid) continue;
+                Apply(rule, pid);
+                return;
+            }
+        }
+        finally { CloseHandle(handle); }
+    }
+
+    void Apply(Rule rule, int pid)
+    {
+        var change = new Change { Label = rule.Label, Pid = pid };
+        IntPtr handle = OpenProcess(PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+        if (handle == IntPtr.Zero)
+        {
+            change.Error = "OpenProcess error " + Marshal.GetLastWin32Error();
+        }
+        else
+        {
+            change.Before = ClassName(GetPriorityClass(handle));
+            if (!SetPriorityClass(handle, ClassValue(rule.Priority))) change.Error = "SetPriorityClass error " + Marshal.GetLastWin32Error();
+            CloseHandle(handle);
+        }
+        lock (_changes) { _changes.Add(change); }
+    }
+
+    static int ParentPid(IntPtr handle)
+    {
+        var info = new IntPtr[6]; // PROCESS_BASIC_INFORMATION
+        int returned;
+        return NtQueryInformationProcess(handle, 0, info, IntPtr.Size * info.Length, out returned) == 0 ? (int)info[5].ToInt64() : -1;
+    }
+
+    static string ClassName(int value)
+    {
+        int i = Array.IndexOf(ClassValues, value);
+        return i < 0 ? "0x" + value.ToString("x") : ClassNames[i];
+    }
+
+    static int ClassValue(string name)
+    {
+        int i = Array.FindIndex(ClassNames, n => string.Equals(n, name, StringComparison.OrdinalIgnoreCase));
+        if (i < 0) throw new ArgumentException("Unknown priority class " + name);
+        return ClassValues[i];
+    }
+}
+'@
+}
+
+# rules: @{ Label; Image (e.g. MSBuild.exe); Priority (a ProcessPriorityClass name); ParentPid (optional) }
+function startPriorityWatcher {
+    param([hashtable[]]$rules, [string]$pathPrefix)
+    try {
+        addPriorityWatcherType
+        $watcher = [HoblPriorityWatcher]::new($pathPrefix, 50)
+        foreach ($rule in $rules) { $watcher.AddRule($rule.Label, $rule.Image, $rule.Priority, [int]$rule.ParentPid) }
+        $watcher.Start()
+    } catch {
+        " ERROR - Could not start the process priority watcher: $($_.Exception.Message)" | log
+        Exit 1
+    }
+    "-- Process priority watcher started (every 50 ms, executables under $pathPrefix): $(($rules | ForEach-Object { "$($_.Label) -> $($_.Priority)" }) -join ', ')" | log
+    return $watcher
+}
+
+# Stops the watcher and logs one evidence line per rule.
+function stopPriorityWatcher {
+    param($watcher)
+    $watcher.Stop()
+    $changes = $watcher.Changes
+    foreach ($rule in $watcher.Rules) {
+        $handled = @($changes | Where-Object { $_.Label -eq $rule.Label -and -not $_.Error })
+        $failed = @($changes | Where-Object { $_.Label -eq $rule.Label -and $_.Error })
+        $line = "-- Process priority: $($rule.Label) -> $($rule.Priority) for $($handled.Count) process(es)"
+        if ($handled.Count -gt 0) {
+            $already = @($handled | Where-Object { $_.Before -eq $rule.Priority }).Count
+            $running = @($handled | ForEach-Object { [HoblPriorityWatcher]::CurrentPriority($_.Pid) } | Where-Object { $_ })
+            $line += " (PIDs $($handled.Pid -join ' '); $already already $($rule.Priority)); after build $($running.Count) still running"
+            $line += ", $(@($running | Where-Object { $_ -eq $rule.Priority }).Count) of them at $($rule.Priority)"
+        }
+        if ($failed.Count -gt 0) { $line += "; failed for $(($failed | ForEach-Object { "$($_.Pid) ($($_.Error))" }) -join ', ')" }
+        $line | log
+    }
+    "-- Process priority watcher stopped: first poll $([math]::Round($watcher.FirstPollMs, 1)) ms, then $($watcher.Polls) polls, avg $([math]::Round($watcher.TotalPollMs / [math]::Max(1, $watcher.Polls), 3)) ms, max $([math]::Round($watcher.MaxPollMs, 3)) ms" | log
+}
+
+# Puts processes of the active dotnet install that an earlier run left at another priority class back to Normal.
+function resetProcessPriority {
+    param([string]$name, [string]$pathPrefix)
+    $reset = @()
+    foreach ($p in @(Get-Process -Name $name -ErrorAction SilentlyContinue)) {
+        try {
+            if ($p.PriorityClass -ne 'Normal' -and $p.Path -and $p.Path.StartsWith($pathPrefix.TrimEnd('\') + '\', 'OrdinalIgnoreCase')) {
+                $before = $p.PriorityClass
+                $p.PriorityClass = 'Normal'
+                $reset += "$($p.Id) ($before)"
+            }
+        } catch {
+            "   Could not check or reset the priority class of $name process $($p.Id): $($_.Exception.Message)" | log
+        }
+    }
+    if ($reset.Count -gt 0) { "-- Process priority: reset $($reset.Count) $name process(es) left by an earlier run to Normal: $($reset -join ', ')" | log }
+}
+
 "-- net_aspire run started" | log
 Write-RunPhaseMarker "phase.run_prep.start"
 
@@ -433,6 +834,33 @@ $vbcsDll = Join-Path $roslynDir "VBCSCompiler.dll"
 if (Test-Path $vbcsDll) {
     "-- VBCSCompiler.dll: $([Diagnostics.FileVersionInfo]::GetVersionInfo($vbcsDll).ProductVersion) sha256=$((Get-FileHash $vbcsDll -Algorithm SHA256).Hash)" | log
 }
+
+# Optional: Csc yields its MSBuild node while compiling (experiment). Without -cscYield, restore the original left by an earlier run.
+$cscTargets = Join-Path (Split-Path $roslynDir -Parent) "Microsoft.CSharp.Core.targets"
+if ($cscYield) {
+    applyCscYield -target $cscTargets -mode $cscYield
+} else {
+    restoreCscYield
+}
+if (Test-Path $cscTargets) {
+    $cscYieldMode = getCscYieldMode $cscTargets
+    if ($cscYieldMode -ne $cscYield) {
+        " ERROR - Microsoft.CSharp.Core.targets has csc yield patch '$cscYieldMode' instead of '$cscYield': $cscTargets" | log
+        Exit 1
+    }
+    $cscYieldState = switch ($cscYieldMode) {
+        "attribute" { 'Csc YieldDuringToolExecution="true" (csc_yield=1)' }
+        "task" { "HoblYieldingCsc YieldDuringToolExecution=`"true`" (csc_yield=2, HoblYieldingCsc.dll sha256=$((Get-FileHash (Join-Path (Split-Path $cscTargets -Parent) 'HoblYieldingCsc.dll') -Algorithm SHA256).Hash))" }
+        default { "SDK original" }
+    }
+    "-- Microsoft.CSharp.Core.targets: $cscYieldState sha256=$((Get-FileHash $cscTargets -Algorithm SHA256).Hash)" | log
+}
+
+# Optional: process priorities for the timed build (experiment). Without them, put back processes that an earlier run
+# left changed (normally the first loop of each row restarts them anyway).
+$dotnetRoot = Split-Path $dotnetCmd.Source -Parent
+if (-not $vbcsPriority) { resetProcessPriority -name VBCSCompiler -pathPrefix $dotnetRoot }
+if (-not $msbuildPriority) { resetProcessPriority -name MSBuild -pathPrefix $dotnetRoot }
 
 # ============================================================================
 # Optional: CPU benchmark instead of clean/restore/build (experiment)
@@ -552,11 +980,21 @@ if ($vbcsShards -gt 1) {
     $env:NET_ASPIRE_VBCS_SHARDS = "$vbcsShards"
     "-- Compiler server shards: $vbcsShards (CustomAfterMicrosoftCommonTargets=$shardTargets)" | log
 }
+if ($roslynLog) {
+    # Roslyn's compiler-server client (Csc task) and server write timestamped per-request logs (server.<pid>.log) into the
+    # existing directory named by RoslynCommandLineLogFile; the server reads it only at startup (restarted below on loop 1).
+    # The server keeps its log open, and HOBL's result upload cannot read files open for writing, so the directory is
+    # outside hobl_data and the logs are copied there after each build.
+    $roslynLogDir = "$scriptDrive\hobl_bin\net_aspire_roslynlog"
+    New-Item -ItemType Directory -Force $roslynLogDir | Out-Null
+    $env:RoslynCommandLineLogFile = $roslynLogDir
+    "-- Roslyn compiler-server logging: RoslynCommandLineLogFile=$roslynLogDir" | log
+}
 if ($shutdownBuildServers) {
     # MSBuild nodes and VBCSCompiler outlive a build; restart them so they start with this run's environment.
     "-- Shutting down MSBuild nodes and compiler servers" | log
-    dotnet build-server shutdown 2>&1 | ForEach-Object { "   $_" | log }
-    stopCompilerServers
+    shutdownBuildServers
+    if ($roslynLog) { Remove-Item "$roslynLogDir\*.log" -Force -ErrorAction SilentlyContinue }
 }
 
 # ============================================================================
@@ -602,6 +1040,20 @@ if ($powerPolicy) {
 }
 
 "-- Build command: dotnet $($buildArgs -join ' ')" | log
+$priorityWatcher = $null
+if ($vbcsPriority -or $msbuildPriority) {
+    $priorityRules = @()
+    if ($vbcsPriority) { $priorityRules += @{ Label = "VBCSCompiler"; Image = "VBCSCompiler.exe"; Priority = $vbcsPriority } }
+    if ($msbuildPriority) {
+        # SDK 11 `dotnet build` hands the build to the MSBuild server (MSBuild.exe /nodemode:8), which runs the scheduler and
+        # the in-proc node 1 and starts the worker nodes (MSBuild.exe /nodemode:1). The dotnet process started here is then
+        # only the server's client, but it runs the scheduler itself when the MSBuild server is not used. Note: MSBuild keeps
+        # only Normal and BelowNormal worker nodes for reuse, so raised worker nodes exit after each build (the server stays).
+        $priorityRules += @{ Label = "MSBuild"; Image = "MSBuild.exe"; Priority = $msbuildPriority }
+        $priorityRules += @{ Label = "dotnet build"; Image = "dotnet.exe"; Priority = $msbuildPriority; ParentPid = $PID }
+    }
+    $priorityWatcher = startPriorityWatcher -rules $priorityRules -pathPrefix $dotnetRoot
+}
 "-- net_aspire build started" | log
 Write-RunPhaseMarker "phase.run_prep.end"
 Write-RunPhaseMarker "phase.run_build.start"
@@ -609,10 +1061,19 @@ Write-RunPhaseMarker "phase.run_build.start"
 $buildDuration = Measure-Command {
     dotnet @buildArgs > "$logDir\net_aspire_build.log" 2>&1
 }
-check($lastexitcode)
+$buildExitCode = $lastexitcode
+if ($priorityWatcher) { stopPriorityWatcher -watcher $priorityWatcher }
+check($buildExitCode)
 removeDefenderExclusions
 restorePowerSettings
 "-- VBCSCompiler processes after build: $(@(Get-Process -Name VBCSCompiler -ErrorAction SilentlyContinue).Count)" | log
+if ($roslynLog) {
+    # Copy-Item can read logs that the compiler servers keep open; the logs of all loops so far accumulate in each file.
+    $roslynLogCopy = "$scriptDrive\hobl_data\roslynlog"
+    New-Item -ItemType Directory -Force $roslynLogCopy | Out-Null
+    Copy-Item "$roslynLogDir\*.log" $roslynLogCopy -Force -ErrorAction SilentlyContinue
+    "-- Roslyn compiler-server logs: $(@(Get-ChildItem $roslynLogCopy -Filter *.log).Count) file(s) copied to $roslynLogCopy" | log
+}
 
 $buildTime = [math]::Round($buildDuration.TotalSeconds, 2)
 "-- net_aspire build completed in ${buildTime}s" | log
