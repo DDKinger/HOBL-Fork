@@ -86,6 +86,11 @@ dotnet build Aspire.slnx --no-restore
   `net_aspire_resources\codegen_release.targets` is imported through `CustomAfterDirectoryBuildTargets` (after Directory.Build.targets and
   Arcade) and sets `Optimize=true` and `DisableImplicitConfigurationDefines=true`. The output paths stay in `Debug`, so the build does the same work.
   Evidence: `Code generators compiled optimized: 6 project(s)` after each build.
+- Experiment: `net_aspire:catalog_skip=1` does not run `GenerateCatalogFiles` of Aspire.ProjectTemplates (Windows only: PowerShell runs
+  `eng\generate-catalog.ps1` and `makecat.exe` for the template .js files; the .cat is signed only by the official build).
+  `net_aspire_resources\catalog_skip.targets` redefines the target empty, which also removes its AfterTargets hook. With
+  `codegen_release=1` as well, the run script writes `hobl_bin\net_aspire_after_dbt.targets` importing both files. Evidence:
+  `GenerateCatalogFiles skipped: 0 catalog file(s) generated in this build`.
 - Diagnostics: `net_aspire:roslyn_log=1` sets `RoslynCommandLineLogFile` so the compiler-server client (Csc task) and the
   servers write timestamped per-request logs (`server.<pid>.log`) to `<drive>\hobl_bin\net_aspire_roslynlog`; they are copied to
   `hobl_data\roslynlog` after each build (the servers keep them open, which HOBL's upload cannot read). About 27 MB per build;

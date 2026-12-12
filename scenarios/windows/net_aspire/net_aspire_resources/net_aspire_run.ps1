@@ -29,6 +29,7 @@ param(
     [string]$cscYield = "",
     [switch]$roslynLog,
     [switch]$codegenRelease,
+    [switch]$catalogSkip,
     [switch]$cpuBench,
     [string]$ossBench = "",
     [int]$ossBenchPerBlock = 2,
@@ -981,17 +982,36 @@ if ($vbcsShards -gt 1) {
     $env:NET_ASPIRE_VBCS_SHARDS = "$vbcsShards"
     "-- Compiler server shards: $vbcsShards (CustomAfterMicrosoftCommonTargets=$shardTargets)" | log
 }
+# Experiments that change the repo's own targets are imported through CustomAfterDirectoryBuildTargets, the last import
+# of Microsoft.Common.targets (after the project file, Directory.Build.targets and Arcade), so they override both.
+$afterDbtTargets = @()
 if ($codegenRelease) {
-    $codegenTargets = "$PSScriptRoot\codegen_release.targets"
-    if (-not (Test-Path $codegenTargets)) {
-        " ERROR - Code generator targets not found: $codegenTargets" | log
-        Exit 1
-    }
     # The repo builds its code generators in Debug and runs them with `dotnet exec`; codegen_release.targets compiles
     # them (and the projects they load) optimized and without DEBUG, keeping their Debug output paths.
-    $env:CustomAfterDirectoryBuildTargets = $codegenTargets
-    "-- Code generators compiled like Release (CustomAfterDirectoryBuildTargets=$codegenTargets)" | log
+    $afterDbtTargets += "$PSScriptRoot\codegen_release.targets"
+    "-- Code generators compiled like Release (codegen_release.targets)" | log
 }
+if ($catalogSkip) {
+    # Aspire.ProjectTemplates runs GenerateCatalogFiles (PowerShell + makecat.exe) on Windows only; its .cat is signed
+    # only by the official build. catalog_skip.targets redefines the target empty, which also drops its AfterTargets hook.
+    $afterDbtTargets += "$PSScriptRoot\catalog_skip.targets"
+    "-- GenerateCatalogFiles skipped (catalog_skip.targets)" | log
+}
+foreach ($t in $afterDbtTargets) {
+    if (-not (Test-Path $t)) {
+        " ERROR - Targets file not found: $t" | log
+        Exit 1
+    }
+}
+if ($afterDbtTargets.Count -eq 1) {
+    $env:CustomAfterDirectoryBuildTargets = $afterDbtTargets[0]
+} elseif ($afterDbtTargets.Count -gt 1) {
+    $combinedTargets = "$scriptDrive\hobl_bin\net_aspire_after_dbt.targets"
+    $imports = ($afterDbtTargets | ForEach-Object { "  <Import Project=`"$_`" />" }) -join "`r`n"
+    Set-Content -Path $combinedTargets -Value "<Project>`r`n$imports`r`n</Project>" -Encoding utf8
+    $env:CustomAfterDirectoryBuildTargets = $combinedTargets
+}
+if ($afterDbtTargets.Count -gt 0) { "-- CustomAfterDirectoryBuildTargets=$($env:CustomAfterDirectoryBuildTargets)" | log }
 if ($roslynLog) {
     # Roslyn's compiler-server client (Csc task) and server write timestamped per-request logs (server.<pid>.log) into the
     # existing directory named by RoslynCommandLineLogFile; the server reads it only at startup (restarted below on loop 1).
@@ -1083,6 +1103,11 @@ if ($codegenRelease) {
     $optimized = @(Select-String -Path "$logDir\net_aspire_build.log" -Pattern 'HOBL codegen_release: (\S+) \(\S*\) Optimize=true' |
         ForEach-Object { $_.Matches[0].Groups[1].Value } | Sort-Object -Unique)
     "-- Code generators compiled optimized: $($optimized.Count) project(s): $($optimized -join ', ')" | log
+}
+if ($catalogSkip) {
+    # generate-catalog.ps1 prints "Generated catalog file: ..." (StandardOutputImportance=High) when the target runs.
+    $catalogs = @(Select-String -Path "$logDir\net_aspire_build.log" -Pattern 'Generated catalog file:').Count
+    "-- GenerateCatalogFiles skipped: $catalogs catalog file(s) generated in this build" | log
 }
 if ($roslynLog) {
     # Copy-Item can read logs that the compiler servers keep open; the logs of all loops so far accumulate in each file.
