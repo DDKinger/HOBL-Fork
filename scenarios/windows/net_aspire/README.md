@@ -98,6 +98,7 @@ dotnet build Aspire.slnx --no-restore
   reuse is unaffected. Defender path exclusions include both copies. Evidence after the restore:
   `Dev Drive evidence: NetCoreTargetingPackRoot=...; NuGetPackageRoot=...` (the run fails if either is not on the Dev Drive).
   The copies stay on E: for later runs.
+  `net_aspire:devdrive_cleanup=E` removes `E:\hobl_devdrive` at the start of a run (logs the free space before and after).
 - Diagnostics: `net_aspire:roslyn_log=1` sets `RoslynCommandLineLogFile` so the compiler-server client (Csc task) and the
   servers write timestamped per-request logs (`server.<pid>.log`) to `<drive>\hobl_bin\net_aspire_roslynlog`; they are copied to
   `hobl_data\roslynlog` after each build (the servers keep them open, which HOBL's upload cannot read). About 27 MB per build;

@@ -35,6 +35,9 @@ param(
     # Drive letter of a Dev Drive for the compilation inputs (targeting packs, NuGet cache). Empty = unchanged.
     [ValidatePattern('^[A-Za-z]?$')]
     [string]$devDriveInputs = "",
+    # Drive letter whose <drive>:\hobl_devdrive (copies made by -devDriveInputs) is removed before the run. Empty = keep.
+    [ValidatePattern('^[A-Za-z]?$')]
+    [string]$devDriveCleanup = "",
     [switch]$cpuBench,
     [string]$ossBench = "",
     [int]$ossBenchPerBlock = 2,
@@ -938,6 +941,14 @@ if ($ossBench) {
 # Optional: compilation inputs on a Dev Drive (experiment)
 # ============================================================================
 $devDrivePacks = $null
+if ($devDriveCleanup) {
+    # Remove the copies made by -devDriveInputs (targeting packs and NuGet cache) to give the shared drive its space back.
+    $cleanupRoot = "${devDriveCleanup}:\hobl_devdrive"
+    $freeBefore = (Get-Volume -DriveLetter $devDriveCleanup -ErrorAction SilentlyContinue).SizeRemaining
+    if (Test-Path $cleanupRoot) { Remove-Item $cleanupRoot -Recurse -Force -ErrorAction SilentlyContinue }
+    $freeAfter = (Get-Volume -DriveLetter $devDriveCleanup -ErrorAction SilentlyContinue).SizeRemaining
+    "-- Dev Drive cleanup: $cleanupRoot removed: $(-not (Test-Path $cleanupRoot)); ${devDriveCleanup}: free $([math]::Round($freeBefore / 1GB, 1)) -> $([math]::Round($freeAfter / 1GB, 1)) GB" | log
+}
 if ($devDriveInputs) {
     # Most references of every compilation are targeting-pack assemblies (dotnet\packs) or NuGet packages. Their copies
     # on a Dev Drive (ReFS, only allowed file-system filters attached) are used through NetCoreTargetingPackRoot and
