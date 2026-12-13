@@ -91,6 +91,34 @@ dotnet build Aspire.slnx --no-restore
   `net_aspire_resources\catalog_skip.targets` redefines the target empty, which also removes its AfterTargets hook. With
   `codegen_release=1` as well, the run script writes `hobl_bin\net_aspire_after_dbt.targets` importing both files. Evidence:
   `GenerateCatalogFiles skipped: 0 catalog file(s) generated in this build`.
+- Experiment: `net_aspire:illink_analyzers=off|new` changes the ILLink Roslyn analyzers, i.e. the trim, AOT and single-file
+  analyzers in `ILLink.RoslynAnalyzer.dll` of the `Microsoft.NET.ILLink.Tasks` package that the SDK references implicitly in
+  `IsAotCompatible`, `IsTrimmable` and `PublishAot` projects (one version per target framework: `11.0.0` for net11.0 and
+  `10.0.15` for net10.0 with SDK 11.0.100; about 100 CPU-s of an Aspire build, mostly `GetFlags` -> `GetDisplayName`).
+  `off` (upper-bound control) imports `net_aspire_resources\illink_analyzers_off.targets` through
+  `CustomAfterDirectoryBuildTargets` (combined with `codegen_release` and `catalog_skip` as above). It removes
+  `ILLink.RoslynAnalyzer.dll` and `ILLink.CodeFixProvider.dll` from the `Analyzer` items of every project right after
+  `ResolveLockFileAnalyzers` (and again before `CoreCompile`), so no compilation loads them; restore, the package's targets
+  and all properties stay as in the default build, so restore and the `--no-restore` build agree. (Setting
+  `EnableTrimAnalyzer`, `EnableAotAnalyzer` and `EnableSingleFileAnalyzer` to false would still load the analyzer in every
+  compilation, and `_RequiresILLinkPack=false` would change restore, runtime pack selection and the assembly metadata.)
+  `new` replaces, after each restore, both files of every `Microsoft.NET.ILLink.Tasks` version listed in the build's
+  `artifacts\obj\*\project.assets.json`, in the NuGet folder recorded there (so `workload_drive` and `devdrive_inputs` are
+  followed), by `net_aspire_resources\illink_analyzer`: the official .NET 12 daily build
+  `Microsoft.NET.ILLink.Tasks 12.0.0-alpha.1.26612.102` (dnceng `dotnet12` feed), which contains dotnet/runtime#134732 and
+  #134594 and, like 11.0.0, is built against Microsoft.CodeAnalysis 5.0, so the SDK 11.0.100 compiler (Roslyn 5.12) loads it
+  (provenance, hashes and the compatibility check: `illink_analyzer\PROVENANCE.txt`). The originals are backed up to
+  `hobl_bin\net_aspire_illink_analyzer\` and recorded with their SHA256 in `hobl_bin\net_aspire_illink_analyzer.txt` before
+  they are replaced; the next run without `new` and teardown restore them, hash-checked (the package's `.nupkg`, kept by
+  NuGet in the same folder, is the fallback source). The build servers, including leftover `vbcs_shards` compiler servers,
+  are restarted whenever the files change, because compiler servers keep analyzer assemblies loaded.
+  Evidence after each restore, from `dotnet msbuild -t:ResolveLockFileAnalyzers -getItem:Analyzer` with the build's global
+  properties for each target framework of `src\Components\Aspire.Npgsql` (IsAotCompatible):
+  `-- ILLink analyzer evidence: src\Components\Aspire.Npgsql\Aspire.Npgsql.csproj (net10.0): present: <path> (package 10.0.15;
+  file version ..., sha256=...)` or `... no ILLink analyzer among N Analyzer item(s)`; the run fails if `off` still has the
+  analyzer or `new` has another file. After the build: `-- ILLink analyzers off: removed in N project build(s) ...` resp.
+  `-- ILLink analyzers new: N file(s) replaced, 0 changed during the build; CS8032/CS9057 for ILLink in the build log: 0`.
+  No re-prep needed.
 - Experiment: `net_aspire:devdrive_inputs=E` puts the compilation inputs on the Dev Drive E: (ReFS; only allowed file-system
   filters attach): `dotnet\packs` (the targeting-pack reference assemblies of every compilation) is mirrored to
   `E:\hobl_devdrive\packs` and used through `NetCoreTargetingPackRoot`, and `NUGET_PACKAGES=E:\hobl_devdrive\nuget\packages` is

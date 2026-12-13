@@ -39,6 +39,9 @@ param(
     [int]$cpuAccountLoop = 0,
     [switch]$codegenRelease,
     [switch]$catalogSkip,
+    # ILLink Roslyn analyzers (trim, AOT, single file): off = not run, new = swapped for a build with the upstream fixes.
+    [ValidateSet("", "off", "new")]
+    [string]$illinkAnalyzers = "",
     # Drive letter of a Dev Drive for the compilation inputs (targeting packs, NuGet cache). Empty = unchanged.
     [ValidatePattern('^[A-Za-z]?$')]
     [string]$devDriveInputs = "",
@@ -842,6 +845,258 @@ function stopCpuAccount {
     return $true
 }
 
+# -illinkAnalyzers: the ILLink Roslyn analyzers, i.e. the trim, AOT and single-file analyzers in ILLink.RoslynAnalyzer.dll
+# (next to ILLink.CodeFixProvider.dll in analyzers\dotnet\cs of the Microsoft.NET.ILLink.Tasks package, which the SDK
+# references implicitly in IsAotCompatible, IsTrimmable and PublishAot projects, one version per target framework: SDK
+# 11.0.100 uses 11.0.0 for net11.0 and 10.0.15 for net10.0).
+#   off: illink_analyzers_off.targets (CustomAfterDirectoryBuildTargets) removes them from the Analyzer items of every
+#        project, so no compilation loads or runs them; restore and everything else stay unchanged.
+#   new: after the restore, both files of every Microsoft.NET.ILLink.Tasks package in the build's assets files are replaced
+#        in the NuGet global packages folder by illink_analyzer\ (an official .NET 12 build containing dotnet/runtime#134732
+#        and #134594, see illink_analyzer\PROVENANCE.txt). Each original is backed up to hobl_bin\net_aspire_illink_analyzer\
+#        and "<target>`t<original sha256>`t<backup>" is recorded in the state file before it is replaced, so the next run
+#        without -illinkAnalyzers new and the teardown script restore it (hash-checked; the package's .nupkg, which NuGet
+#        keeps in the package folder, is the fallback source).
+# Compiler servers keep analyzer assemblies loaded, so the build servers are restarted whenever the files change.
+$illinkStateFile = "$scriptDrive\hobl_bin\net_aspire_illink_analyzer.txt"
+$illinkBackupDir = "$scriptDrive\hobl_bin\net_aspire_illink_analyzer"
+$illinkNewDir = "$PSScriptRoot\illink_analyzer"
+$illinkFiles = @("ILLink.RoslynAnalyzer.dll", "ILLink.CodeFixProvider.dll")
+# Evidence project: IsAotCompatible via src\Components\Directory.Build.props, built for net10.0 and net11.0.
+$illinkProbeProject = "src\Components\Aspire.Npgsql\Aspire.Npgsql.csproj"
+
+function getIllinkState {
+    if (-not (Test-Path $illinkStateFile)) { return @() }
+    return @(Get-Content $illinkStateFile | Where-Object { $_ } | ForEach-Object {
+        $target, $hash, $backup = $_ -split "`t"
+        [pscustomobject]@{ Target = $target; Hash = $hash; Backup = $backup }
+    })
+}
+
+# SHA256 of the package's own copy of an analyzer file (NuGet keeps <id>.<version>.nupkg in the package folder), extracted
+# to $extractTo if given; $null if there is no .nupkg or no such entry.
+function getIllinkPackageOriginal {
+    param([string]$target, [string]$extractTo = "")
+    $packageDir = [IO.Path]::GetFullPath([IO.Path]::Combine($target, "..\..\..\.."))
+    $nupkg = @(Get-ChildItem -LiteralPath $packageDir -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension -eq ".nupkg" })
+    if ($nupkg.Count -ne 1) { return $null }
+    $zip = $null
+    try {
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $zip = [IO.Compression.ZipFile]::OpenRead($nupkg[0].FullName)
+        $entry = $zip.GetEntry("analyzers/dotnet/cs/$([IO.Path]::GetFileName($target))")
+        if (-not $entry) { return $null }
+        if ($extractTo) {
+            [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $extractTo, $true)
+            return (Get-FileHash -LiteralPath $extractTo -Algorithm SHA256).Hash
+        }
+        $stream = $entry.Open()
+        $sha = [Security.Cryptography.SHA256]::Create()
+        try { return [BitConverter]::ToString($sha.ComputeHash($stream)).Replace("-", "") } finally { $sha.Dispose(); $stream.Dispose() }
+    } catch {
+        return $null
+    } finally {
+        if ($zip) { $zip.Dispose() }
+    }
+}
+
+# Package folders of every Microsoft.NET.ILLink.Tasks version in the given project.assets.json files, located as
+# ResolvePackageAssets locates them: the library's path under the first of the file's packageFolders that has it.
+function getIllinkPackageDirs {
+    param([string[]]$assetsFiles)
+    Add-Type -AssemblyName System.Text.Json
+    $dirs = [Collections.Generic.SortedSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($file in $assetsFiles) {
+        $text = [IO.File]::ReadAllText($file)
+        if ($text.IndexOf('"Microsoft.NET.ILLink.Tasks/', [StringComparison]::OrdinalIgnoreCase) -lt 0) { continue }
+        $doc = [Text.Json.JsonDocument]::Parse($text)
+        try {
+            $folders = @($doc.RootElement.GetProperty("packageFolders").EnumerateObject() | ForEach-Object { $_.Name })
+            $libraries = $doc.RootElement.GetProperty("libraries")
+            # Library keys are "<id>/<version>"; look them up directly instead of enumerating every library.
+            $keys = @([regex]::Matches($text, '"(Microsoft\.NET\.ILLink\.Tasks/[^"]+)"\s*:', 'IgnoreCase') | ForEach-Object { $_.Groups[1].Value } | Select-Object -Unique)
+            foreach ($key in $keys) {
+                $path = $libraries.GetProperty($key).GetProperty("path").GetString() -replace '/', '\'
+                $dir = $folders | ForEach-Object { [IO.Path]::GetFullPath((Join-Path $_ $path)) } |
+                    Where-Object { Test-Path (Join-Path $_ "analyzers\dotnet\cs\$($illinkFiles[0])") } | Select-Object -First 1
+                if (-not $dir) { throw "$key of $file is not in its packageFolders ($($folders -join '; '))" }
+                [void]$dirs.Add($dir)
+            }
+        } finally {
+            $doc.Dispose()
+        }
+    }
+    return @($dirs)
+}
+
+# Restores the original analyzer files recorded in the state file (hash-checked) and restarts the build servers first.
+# Returns $false if any could not be restored; the state file then stays, so the next run or teardown tries again.
+function restoreIllinkAnalyzers {
+    $entries = @(getIllinkState)
+    if ($entries.Count -eq 0) {
+        Remove-Item $illinkStateFile -Force -ErrorAction SilentlyContinue
+        return $true
+    }
+    "-- Restoring $($entries.Count) original ILLink analyzer file(s) (restarting build servers): $(($entries | ForEach-Object { $_.Target }) -join '; ')" | log
+    shutdownBuildServers
+    $failed = $false
+    foreach ($e in $entries) {
+        try {
+            if ((Test-Path $e.Target) -and (Get-FileHash $e.Target -Algorithm SHA256).Hash -eq $e.Hash) { continue }
+            $packageDir = [IO.Path]::GetFullPath([IO.Path]::Combine($e.Target, "..\..\..\.."))
+            if (-not (Test-Path (Join-Path $packageDir ".nupkg.metadata")) -and -not (Test-Path (Join-Path $packageDir "*.nupkg.sha512"))) {
+                # The package was removed from the NuGet folder (e.g. a cleared cache); the next restore extracts the original.
+                "   Package no longer installed, nothing to restore: $packageDir" | log
+                continue
+            }
+            if ((Test-Path $e.Backup) -and (Get-FileHash $e.Backup -Algorithm SHA256).Hash -eq $e.Hash) {
+                Copy-Item $e.Backup $e.Target -Force -ErrorAction Stop
+            } else {
+                "   Backup missing or changed, extracting the original from the package's .nupkg: $($e.Target)" | log
+                getIllinkPackageOriginal $e.Target $e.Target | Out-Null
+            }
+            if (-not (Test-Path $e.Target) -or (Get-FileHash $e.Target -Algorithm SHA256).Hash -ne $e.Hash) {
+                " ERROR - Restored ILLink analyzer file does not match the original hash $($e.Hash): $($e.Target)" | log
+                $failed = $true
+            }
+        } catch {
+            " ERROR - Failed to restore $($e.Target) : $($_.Exception.Message)" | log
+            $failed = $true
+        }
+    }
+    if ($failed) { return $false }
+    Remove-Item $illinkStateFile -Force
+    Remove-Item $illinkBackupDir -Recurse -Force -ErrorAction SilentlyContinue
+    return $true
+}
+
+# Replaces the analyzer files in the given package folders by illink_analyzer\ (no-op where already done). Returns $false
+# on failure, after putting back what it replaced.
+function applyIllinkAnalyzers {
+    param([string[]]$packageDirs)
+    $newHashes = @{}
+    foreach ($name in $illinkFiles) {
+        $file = Join-Path $illinkNewDir $name
+        if (-not (Test-Path $file)) {
+            " ERROR - New ILLink analyzer file not found: $file" | log
+            return $false
+        }
+        $newHashes[$name] = (Get-FileHash $file -Algorithm SHA256).Hash
+    }
+    $targets = @(foreach ($dir in $packageDirs) { foreach ($name in $illinkFiles) { Join-Path $dir "analyzers\dotnet\cs\$name" } })
+    $state = @(getIllinkState)
+    if (@($state | Where-Object { $targets -notcontains $_.Target }).Count -gt 0) {
+        # Recorded by an earlier run for package folders that this build does not use (other NuGet folder or SDK).
+        "-- ILLink analyzer files replaced by an earlier run are not used by this build; restoring them first" | log
+        if (-not (restoreIllinkAnalyzers)) { return $false }
+        $state = @()
+    }
+    $pending = @()
+    foreach ($target in $targets) {
+        if (-not (Test-Path $target)) {
+            " ERROR - ILLink analyzer file not found: $target" | log
+            return $false
+        }
+        $hash = (Get-FileHash $target -Algorithm SHA256).Hash
+        $recorded = $state | Where-Object { $_.Target -eq $target } | Select-Object -First 1
+        if ($hash -eq $newHashes[[IO.Path]::GetFileName($target)]) {
+            if ($recorded) { continue }
+            # Replaced but not recorded (state file lost): record the package's own copy as the original.
+            $original = getIllinkPackageOriginal $target
+            if (-not $original) {
+                " ERROR - $target is already the new file, but neither the state file nor the package's .nupkg has the original" | log
+                return $false
+            }
+            $pending += [pscustomobject]@{ Target = $target; Hash = $original; FromPackage = $true }
+            continue
+        }
+        if ($recorded) {
+            if ($hash -ne $recorded.Hash) {
+                " ERROR - $target changed since net_aspire replaced it (neither the original nor the new file); not replacing it" | log
+                return $false
+            }
+            # Put back outside of net_aspire (e.g. the package was extracted again): replace it again.
+            $pending += [pscustomobject]@{ Target = $target; Hash = $hash; FromPackage = $false; Recorded = $true }
+            continue
+        }
+        $original = getIllinkPackageOriginal $target
+        if ($original -and $original -ne $hash) {
+            " ERROR - $target differs from the package's own copy (changed outside net_aspire?); not replacing it" | log
+            return $false
+        }
+        $pending += [pscustomobject]@{ Target = $target; Hash = $hash; FromPackage = $false }
+    }
+    if ($pending.Count -eq 0) { return $true }
+    "-- Replacing $($pending.Count) ILLink analyzer file(s) by $illinkNewDir (restarting build servers)" | log
+    shutdownBuildServers
+    New-Item -ItemType Directory -Force $illinkBackupDir | Out-Null
+    # Record before replacing so an interrupted run can still be restored.
+    $index = $state.Count
+    foreach ($p in @($pending | Where-Object { -not $_.Recorded })) {
+        $index++
+        $packageVersion = Split-Path ([IO.Path]::GetFullPath([IO.Path]::Combine($p.Target, "..\..\..\.."))) -Leaf
+        $backup = Join-Path $illinkBackupDir ("{0}_{1}_{2}" -f $index, $packageVersion, (Split-Path $p.Target -Leaf))
+        try {
+            if ($p.FromPackage) { getIllinkPackageOriginal $p.Target $backup | Out-Null } else { Copy-Item $p.Target $backup -Force -ErrorAction Stop }
+            if ((Get-FileHash $backup -Algorithm SHA256).Hash -ne $p.Hash) { throw "the backup does not match $($p.Hash)" }
+        } catch {
+            " ERROR - Failed to back up $($p.Target) : $($_.Exception.Message)" | log
+            return $false
+        }
+        Add-Content -Path $illinkStateFile -Value "$($p.Target)`t$($p.Hash)`t$backup" -Encoding utf8
+    }
+    foreach ($p in $pending) {
+        try {
+            Copy-Item (Join-Path $illinkNewDir (Split-Path $p.Target -Leaf)) $p.Target -Force -ErrorAction Stop
+        } catch {
+            " ERROR - Failed to replace $($p.Target) : $($_.Exception.Message)" | log
+            restoreIllinkAnalyzers | Out-Null
+            return $false
+        }
+    }
+    return $true
+}
+
+# Evidence: the Analyzer items that the compiler gets for $project in each of its target frameworks, after the restore:
+# dotnet msbuild -t:ResolveLockFileAnalyzers -getItem:Analyzer with the build's global properties (a static evaluation
+# has no NuGet analyzers). The ResolvePackageAssets cache that this writes goes to a temporary file, so that the timed
+# build does the same work as without the probe. Logs one line per target framework and returns one object per ILLink
+# analyzer item (TargetFramework, Path, Hash), or $null if the probe failed.
+function getIllinkAnalyzerEvidence {
+    param([string]$project, [string[]]$properties)
+    $probe = (dotnet msbuild $project -getProperty:TargetFrameworks -getProperty:TargetFramework -nologo @properties 2>&1) -join "`n"
+    try { $props = ($probe | ConvertFrom-Json).Properties } catch { $props = $null }
+    $tfms = @("$($props.TargetFrameworks);$($props.TargetFramework)" -split ';' | ForEach-Object { $_.Trim() } | Where-Object { $_ } | Select-Object -Unique)
+    if ($tfms.Count -eq 0) {
+        " ERROR - ILLink analyzer evidence: could not evaluate $project : $probe" | log
+        return $null
+    }
+    $found = @()
+    foreach ($tfm in $tfms) {
+        $cache = Join-Path ([IO.Path]::GetTempPath()) "net_aspire_illink_probe_$tfm.assets.cache"
+        $probe = (dotnet msbuild $project "-p:TargetFramework=$tfm" "-p:ProjectAssetsCacheFile=$cache" -t:ResolveLockFileAnalyzers -getItem:Analyzer -nologo @properties 2>&1) -join "`n"
+        $probeExit = $LASTEXITCODE
+        Remove-Item $cache -Force -ErrorAction SilentlyContinue
+        try { $items = @(($probe | ConvertFrom-Json).Items.Analyzer) } catch { $items = $null }
+        if ($probeExit -ne 0 -or $null -eq $items) {
+            " ERROR - ILLink analyzer evidence: dotnet msbuild $project ($tfm) -t:ResolveLockFileAnalyzers -getItem:Analyzer failed: $probe" | log
+            return $null
+        }
+        $illink = @($items | Where-Object { $_.Filename -eq "ILLink.RoslynAnalyzer" })
+        if ($illink.Count -eq 0) {
+            "-- ILLink analyzer evidence: $project ($tfm): no ILLink analyzer among $($items.Count) Analyzer item(s)" | log
+        }
+        foreach ($item in $illink) {
+            $path = $item.FullPath
+            $info = if (Test-Path $path) { [Diagnostics.FileVersionInfo]::GetVersionInfo($path) } else { $null }
+            $hash = if ($info) { (Get-FileHash $path -Algorithm SHA256).Hash } else { "missing" }
+            "-- ILLink analyzer evidence: $project ($tfm): present: $path (package $($item.NuGetPackageVersion); file version $($info.FileVersion), $($info.ProductVersion); sha256=$hash)" | log
+            $found += [pscustomobject]@{ TargetFramework = $tfm; Path = $path; Hash = $hash }
+        }
+    }
+    return , $found
+}
+
 "-- net_aspire run started" | log
 Write-RunPhaseMarker "phase.run_prep.start"
 
@@ -942,6 +1197,13 @@ if (Test-Path $cscTargets) {
 $dotnetRoot = Split-Path $dotnetCmd.Source -Parent
 if (-not $vbcsPriority) { resetProcessPriority -name VBCSCompiler -pathPrefix $dotnetRoot }
 if (-not $msbuildPriority) { resetProcessPriority -name MSBuild -pathPrefix $dotnetRoot }
+
+# Optional: ILLink analyzers replaced by -illinkAnalyzers new (experiment, applied after the restore). Every other run
+# puts back the original files left by an earlier run (no-op when none were recorded).
+if ($illinkAnalyzers -ne "new" -and -not (restoreIllinkAnalyzers)) {
+    " ERROR - Could not restore the original ILLink analyzer files recorded in $illinkStateFile" | log
+    Exit 1
+}
 
 # ============================================================================
 # Optional: CPU benchmark instead of clean/restore/build (experiment)
@@ -1114,6 +1376,12 @@ if ($catalogSkip) {
     $afterDbtTargets += "$PSScriptRoot\catalog_skip.targets"
     "-- GenerateCatalogFiles skipped (catalog_skip.targets)" | log
 }
+if ($illinkAnalyzers -eq "off") {
+    # illink_analyzers_off.targets removes the ILLink analyzers (trim, AOT, single file) from the Analyzer items of every
+    # project; restore is unchanged.
+    $afterDbtTargets += "$PSScriptRoot\illink_analyzers_off.targets"
+    "-- ILLink analyzers not run (illink_analyzers_off.targets)" | log
+}
 foreach ($t in $afterDbtTargets) {
     if (-not (Test-Path $t)) {
         " ERROR - Targets file not found: $t" | log
@@ -1191,6 +1459,38 @@ if ($binlog) {
     $binlogFile = Join-Path "$scriptDrive\hobl_data" "net_aspire_build_$(Get-Date -Format 'yyyyMMdd_HHmmss_fffffff').binlog"
     $buildArgs += "-bl:$binlogFile"
     "-- Binary logging enabled (adds build overhead): $binlogFile" | log
+}
+if ($illinkAnalyzers) {
+    $illinkNewHash = (Get-FileHash (Join-Path $illinkNewDir $illinkFiles[0]) -Algorithm SHA256 -ErrorAction SilentlyContinue).Hash
+    if ($illinkAnalyzers -eq "new") {
+        # The packages that this restore resolved (Arcade puts each project's assets file in artifacts\obj\<project>).
+        $assetsFiles = @(Get-ChildItem "$aspireDir\artifacts\obj" -Filter project.assets.json -File -Recurse -Depth 1 -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
+        try {
+            $illinkPackageDirs = @(getIllinkPackageDirs $assetsFiles)
+        } catch {
+            " ERROR - Could not read the Microsoft.NET.ILLink.Tasks packages of the build: $($_.Exception.Message)" | log
+            check(1)
+        }
+        if ($illinkPackageDirs.Count -eq 0) {
+            " ERROR - No Microsoft.NET.ILLink.Tasks package in the $($assetsFiles.Count) project.assets.json file(s) under $aspireDir\artifacts\obj" | log
+            check(1)
+        }
+        if (-not (applyIllinkAnalyzers $illinkPackageDirs)) { check(1) }
+        $illinkNewVersion = [Diagnostics.FileVersionInfo]::GetVersionInfo((Join-Path $illinkNewDir $illinkFiles[0])).ProductVersion
+        "-- ILLink analyzers new: $($illinkFiles -join ' and ') of the $($illinkPackageDirs.Count) Microsoft.NET.ILLink.Tasks package(s) in $($assetsFiles.Count) assets files are $illinkNewVersion (ILLink.RoslynAnalyzer.dll sha256=$illinkNewHash): $($illinkPackageDirs -join '; ')" | log
+    }
+    # Evidence after the restore, with the build's global properties: is an ILLink analyzer an Analyzer item, which file.
+    $illinkEvidence = getIllinkAnalyzerEvidence -project $illinkProbeProject -properties @($buildArgs | Where-Object { $_ -match '^-p:' })
+    if ($null -eq $illinkEvidence) { check(1) }
+    if ($illinkAnalyzers -eq "off" -and $illinkEvidence.Count -gt 0) {
+        " ERROR - illink_analyzers=off: $illinkProbeProject still has the ILLink analyzer" | log
+        check(1)
+    }
+    $illinkNotNew = @($illinkEvidence | Where-Object { $_.Hash -ne $illinkNewHash })
+    if ($illinkAnalyzers -eq "new" -and ($illinkEvidence.Count -eq 0 -or $illinkNotNew.Count -gt 0)) {
+        " ERROR - illink_analyzers=new: $illinkProbeProject does not use the new ILLink analyzer (sha256=$illinkNewHash) everywhere: $(($illinkNotNew | ForEach-Object { "$($_.TargetFramework) $($_.Path) $($_.Hash)" }) -join '; ')" | log
+        check(1)
+    }
 }
 
 if ($powerPolicy) {
@@ -1304,6 +1604,29 @@ if ($catalogSkip) {
     # generate-catalog.ps1 prints "Generated catalog file: ..." (StandardOutputImportance=High) when the target runs.
     $catalogs = @(Select-String -Path "$logDir\net_aspire_build.log" -Pattern 'Generated catalog file:').Count
     "-- GenerateCatalogFiles skipped: $catalogs catalog file(s) generated in this build" | log
+}
+if ($illinkAnalyzers -eq "off") {
+    # illink_analyzers_off.targets prints one line per project build (project and target framework) whose ILLink
+    # analyzers it removed.
+    $illinkRemoved = @(Select-String -Path "$logDir\net_aspire_build.log" -Pattern 'HOBL illink_analyzers=off: ')
+    $illinkRemovedLate = @($illinkRemoved | Where-Object { $_.Line -match 'removed before CoreCompile' }).Count
+    "-- ILLink analyzers off: removed in $($illinkRemoved.Count) project build(s) of this build ($illinkRemovedLate of them only before CoreCompile)" | log
+    if ($illinkRemoved.Count -eq 0) {
+        " ERROR - illink_analyzers=off: illink_analyzers_off.targets removed no ILLink analyzer in this build" | log
+        check(1)
+    }
+}
+if ($illinkAnalyzers -eq "new") {
+    # The replaced files must still be in place, and no compilation may have failed to load them (CS8032, CS9057).
+    $illinkReplaced = @(getIllinkState)
+    $illinkChanged = @($illinkReplaced | Where-Object {
+        (Get-FileHash $_.Target -Algorithm SHA256).Hash -ne (Get-FileHash (Join-Path $illinkNewDir (Split-Path $_.Target -Leaf)) -Algorithm SHA256).Hash })
+    $illinkLoadErrors = @(Select-String -Path "$logDir\net_aspire_build.log" -Pattern '\b(CS8032|CS9057)\b.*ILLink')
+    "-- ILLink analyzers new: $($illinkReplaced.Count) file(s) replaced, $($illinkChanged.Count) changed during the build; CS8032/CS9057 for ILLink in the build log: $($illinkLoadErrors.Count)" | log
+    if ($illinkReplaced.Count -eq 0 -or $illinkChanged.Count -gt 0 -or $illinkLoadErrors.Count -gt 0) {
+        " ERROR - illink_analyzers=new: the new ILLink analyzer was not in place or not loaded during the build" | log
+        check(1)
+    }
 }
 if ($roslynLog) {
     # Copy-Item can read logs that the compiler servers keep open; the logs of all loops so far accumulate in each file.

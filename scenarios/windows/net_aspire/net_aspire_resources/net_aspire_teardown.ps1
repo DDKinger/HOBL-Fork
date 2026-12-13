@@ -141,6 +141,64 @@ if (Test-Path $cscYieldStateFile) {
     }
 }
 
+# Safety net: restore the ILLink analyzer files that a net_aspire_run.ps1 -illinkAnalyzers new run replaced in the NuGet
+# global packages folder. One line per file: "<target>`t<original sha256>`t<backup>"; the package's .nupkg (kept by
+# NuGet in the package folder) is the fallback source when a backup is missing.
+$illinkStateFile = "$scriptDrive\hobl_bin\net_aspire_illink_analyzer.txt"
+$illinkBackupDir = "$scriptDrive\hobl_bin\net_aspire_illink_analyzer"
+if (Test-Path $illinkStateFile) {
+    $entries = @(Get-Content $illinkStateFile | Where-Object { $_ })
+    "-- Restoring $($entries.Count) original ILLink analyzer file(s)" | log
+    # Compiler servers keep analyzer assemblies loaded; -vbcsShards servers are not reached by build-server shutdown.
+    dotnet build-server shutdown 2>&1 | Out-Null
+    $servers = @(Get-Process -Name VBCSCompiler -ErrorAction SilentlyContinue)
+    if ($servers.Count -gt 0) {
+        "   Stopping $($servers.Count) remaining VBCSCompiler process(es)" | log
+        $servers | Stop-Process -Force -ErrorAction SilentlyContinue
+        $servers | ForEach-Object { $_.WaitForExit(10000) | Out-Null }
+    }
+    $failed = $false
+    foreach ($entry in $entries) {
+        $target, $originalHash, $backup = $entry -split "`t"
+        try {
+            if ((Test-Path $target) -and (Get-FileHash $target -Algorithm SHA256).Hash -eq $originalHash) { continue }
+            $packageDir = [IO.Path]::GetFullPath([IO.Path]::Combine($target, "..\..\..\.."))
+            if (-not (Test-Path (Join-Path $packageDir ".nupkg.metadata")) -and -not (Test-Path (Join-Path $packageDir "*.nupkg.sha512"))) {
+                # The package was removed from the NuGet folder (e.g. a cleared cache); the next restore extracts the original.
+                "   Package no longer installed, nothing to restore: $packageDir" | log
+                continue
+            }
+            if ((Test-Path $backup) -and (Get-FileHash $backup -Algorithm SHA256).Hash -eq $originalHash) {
+                Copy-Item $backup $target -Force -ErrorAction Stop
+            } else {
+                "   Backup missing or changed, extracting the original from the package's .nupkg: $target" | log
+                $nupkg = @(Get-ChildItem -LiteralPath $packageDir -File -ErrorAction Stop | Where-Object { $_.Extension -eq ".nupkg" })
+                if ($nupkg.Count -ne 1) { throw "no backup and no .nupkg in $packageDir" }
+                Add-Type -AssemblyName System.IO.Compression.FileSystem
+                $zip = [IO.Compression.ZipFile]::OpenRead($nupkg[0].FullName)
+                try {
+                    $zipEntry = $zip.GetEntry("analyzers/dotnet/cs/$([IO.Path]::GetFileName($target))")
+                    if (-not $zipEntry) { throw "no backup and $($nupkg[0].Name) has no such file" }
+                    [IO.Compression.ZipFileExtensions]::ExtractToFile($zipEntry, $target, $true)
+                } finally {
+                    $zip.Dispose()
+                }
+            }
+            if ((Get-FileHash $target -Algorithm SHA256).Hash -ne $originalHash) {
+                " ERROR - Restored ILLink analyzer file does not match the original hash: $target" | log
+                $failed = $true
+            }
+        } catch {
+            " ERROR - Failed to restore $target : $($_.Exception.Message)" | log
+            $failed = $true
+        }
+    }
+    if (-not $failed) {
+        Remove-Item $illinkStateFile -Force
+        Remove-Item $illinkBackupDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
 # Safety net: cancel the ETW build trace of an interrupted net_aspire_run.ps1 -etwBuildTrace run.
 $etwBuildTraceStateFile = "$scriptDrive\hobl_bin\net_aspire_etw_build_trace.txt"
 if (Test-Path $etwBuildTraceStateFile) {

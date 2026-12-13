@@ -33,6 +33,7 @@ class NetAspire(core.app_scenario.Scenario):
     Params.setDefault(module, 'devdrive_inputs', '', desc="Experiment: drive letter of a Dev Drive (e.g. E) for the compilation inputs: the targeting packs (dotnet\\packs, the reference assemblies of every compilation) are mirrored to <drive>:\\hobl_devdrive\\packs and used through NetCoreTargetingPackRoot, and NUGET_PACKAGES points to <drive>:\\hobl_devdrive\\nuget\\packages (filled by the untimed restore). The SDK and the sources stay where they are. The copies are kept for later runs. Empty = unchanged.")
     Params.setDefault(module, 'devdrive_cleanup', '', desc="Housekeeping: drive letter whose <drive>:\\hobl_devdrive (the copies made by devdrive_inputs) is removed at the start of the run, to give a shared Dev Drive its space back. Cannot be combined with devdrive_inputs. Empty = keep.")
     Params.setDefault(module, 'catalog_skip', '0', desc="Experiment: do not run Aspire.ProjectTemplates' GenerateCatalogFiles (Windows-only PowerShell + makecat.exe step whose .cat is signed only by the official build), via net_aspire_resources\\catalog_skip.targets (empty redefinition, imported through CustomAfterDirectoryBuildTargets).", valOptions=['0', '1'])
+    Params.setDefault(module, 'illink_analyzers', '', desc="Experiment: the ILLink Roslyn analyzers (trim, AOT and single-file analyzers: ILLink.RoslynAnalyzer.dll of the Microsoft.NET.ILLink.Tasks package that the SDK references in IsAotCompatible, IsTrimmable and PublishAot projects; about 100 CPU-s per Aspire build). off = upper-bound control: removed from the Analyzer items of every project by net_aspire_resources\\illink_analyzers_off.targets (through CustomAfterDirectoryBuildTargets), restore unchanged. new = after the restore, ILLink.RoslynAnalyzer.dll and ILLink.CodeFixProvider.dll of every Microsoft.NET.ILLink.Tasks version in the build's assets files (11.0.0 and 10.0.15 with SDK 11.0.100) are replaced in the NuGet global packages folder by net_aspire_resources\\illink_analyzer, an official .NET 12 build that contains dotnet/runtime#134732 and #134594 (see PROVENANCE.txt); build servers are restarted whenever the files change, and the originals are restored (hash-checked) by the next run without new and by teardown. Both log evidence after each restore (the Analyzer items of src\\Components\\Aspire.Npgsql per target framework) and fail if it does not hold. Empty = unchanged.", valOptions=['', 'off', 'new'])
     Params.setDefault(module, 'roslyn_log', '0', desc="Diagnostics: Roslyn compiler-server client/server logs (RoslynCommandLineLogFile) for every compile, written outside hobl_data while the servers hold them open and copied to hobl_data\\roslynlog after each build (about 27 MB per build). Adds a little overhead; not for timing rows.", valOptions=['0', '1'])
     Params.setDefault(module, 'etw_rearm_sampling', '0', desc="Diagnostics for etl_trace rows: during each timed build, run wpr -setprofint 10001 and 10000 every 2 s. On the N1X DUT a vendor display service occasionally binds a thread to every core in turn, after which ETW CPU sampling stops for good on each core; re-setting the interval was meant to re-arm it, but it does not (tested: no samples follow). Use etw_build_trace instead. Logs the number of re-arms and the profile interval.", valOptions=['0', '1'])
     Params.setDefault(module, 'etw_build_trace', '', desc="Diagnostics: record an ETW trace of the last loop's timed build only, from just before dotnet build to just after it, saved as hobl_data\\net_aspire_build.etl (wpr -filemode, -compress, -skipPdbGen; markers build_start and build_end). Value: a WPR profile file in providers\\ (e.g. vbcs_cpu_fileio.wprp, uploaded to the DUT) or a built-in WPR profile name (e.g. GeneralProfile). Use it instead of the etl_trace tool, whose trace starts at test begin: on the N1X DUT a vendor display service binds a thread to every core in turn once, 30-60 s into such a trace, after which CPU sampling stops for good on every core, so the timed builds get no CPU samples. Cannot be combined with the etl_trace tool (one WPR session at a time).")
@@ -118,6 +119,11 @@ class NetAspire(core.app_scenario.Scenario):
             raise ValueError(f"{self.module}:devdrive_cleanup removes what devdrive_inputs uses; do not combine them.")
         if (self.codegen_release or self.catalog_skip) and (self.cpu_bench or self.oss_bench):
             raise ValueError(f"{self.module}:codegen_release and catalog_skip apply to the Aspire build only; they cannot be combined with cpu_bench or oss_bench.")
+        self.illink_analyzers = Params.get(self.module, 'illink_analyzers').strip().lower()
+        if self.illink_analyzers not in ('', 'off', 'new'):
+            raise ValueError(f"{self.module}:illink_analyzers must be empty, 'off' or 'new', got {self.illink_analyzers!r}.")
+        if self.illink_analyzers and (self.cpu_bench or self.oss_bench):
+            raise ValueError(f"{self.module}:illink_analyzers applies to the Aspire build only; it cannot be combined with cpu_bench or oss_bench.")
         self.etw_build_trace = Params.get(self.module, 'etw_build_trace').strip()
         if self.etw_build_trace:
             if not re.fullmatch(r'[A-Za-z0-9_.-]+', self.etw_build_trace):
@@ -192,6 +198,8 @@ class NetAspire(core.app_scenario.Scenario):
             run_args += " -codegenRelease"
         if self.catalog_skip:
             run_args += " -catalogSkip"
+        if self.illink_analyzers:
+            run_args += f" -illinkAnalyzers {self.illink_analyzers}"
         if self.devdrive_inputs:
             run_args += f" -devDriveInputs {self.devdrive_inputs}"
         if self.devdrive_cleanup:
