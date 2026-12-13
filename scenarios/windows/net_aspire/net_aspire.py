@@ -28,6 +28,7 @@ class NetAspire(core.app_scenario.Scenario):
     Params.setDefault(module, 'skip_playwright_browser_install', '0', desc="Skip Playwright browser installation during the timed build, matching microsoft/aspire#22815 (0 = install, the Aspire v17.0.0 local Windows default).", valOptions=['0', '1'])
     Params.setDefault(module, 'max_cpu_count', '0', desc="Experiment: limit MSBuild worker nodes for the timed build (-maxcpucount:N). 0 = MSBuild default (one node per logical CPU).")
     Params.setDefault(module, 'build_env', '', desc="Experiment: comma-separated NAME=VALUE environment variables for clean/restore/build, e.g. DOTNET_ThreadPool_UnfairSemaphoreSpinLimit=0. Build servers are restarted before the first loop so they pick the values up.")
+    Params.setDefault(module, 'sdk_runtimeconfig', '', desc="Experiment: runtime settings for one kind of build process only (build_env reaches every .NET process): comma-separated <target>:<configProperty>=<value> entries set in runtimeOptions.configProperties of the active SDK's runtimeconfig.json for the target, msbuild = MSBuild.runtimeconfig.json (MSBuild server and worker nodes, MSBuild.exe) or vbcs = Roslyn\\bincore\\VBCSCompiler.runtimeconfig.json (compiler servers), e.g. msbuild:System.Threading.ThreadPool.UnfairSemaphoreSpinLimit=0 or vbcs:System.GC.HeapCount=5,vbcs:System.GC.NoAffinitize=true. Values: true/false (JSON booleans), integers (numbers) or other [A-Za-z0-9_.-] text (strings). The build servers and MSBuild processes are restarted whenever a file changes; the SDK's original files are restored (hash-checked) by the next run without the option and by teardown. Rejected with a DOTNET_/COMPlus_ variable in build_env that overrides one of the settings. The run log shows each file's configProperties and, after each build, the start times and .NET runtime threads (e.g. '.NET Server GC' per GC heap) of the processes that ran it.")
     Params.setDefault(module, 'vbcs_patch', '0', desc="Experiment: swap in a patched SDK 11.0.100 compiler server (net_aspire_resources\\vbcs_patch) whose BuildRequest.ReadAsync reads the whole request before parsing: 1 = into new byte[length] (VBCSCompiler.dll), 2 = into a buffer rented from ArrayPool<byte>.Shared (VBCSCompiler.pooled.dll), 3 = control: the same sources and build without the fix (VBCSCompiler.rebuilt.dll; separates the fix from the rebuild, which is IL-only while the SDK's original is ReadyToRun), 4 = 2 plus fewer file-system calls per compilation (VBCSCompiler.fsopt.dll: one attribute query per reference, reference timestamps under packs and the NuGet cache cached across compilations, which build_env=RoslynServerReferenceTimestampCache=0 disables, and analyzer MVIDs cached), 5 = 2 plus only the single attribute query per reference (VBCSCompiler.fsopta.dll). The SDK's original file is restored by the next run without this option and by teardown.", valOptions=['0', '1', '2', '3', '4', '5'])
     Params.setDefault(module, 'codegen_release', '0', desc="Experiment: compile the repo's build-time code generators (ConfigurationSchemaGenerator, Aspire.Hosting.Native.CodeGeneration and the projects they load) optimized and without DEBUG as in a Release build, keeping their Debug output paths (net_aspire_resources\\codegen_release.targets via CustomAfterDirectoryBuildTargets). The Debug build runs them with dotnet exec about 74 times per build.", valOptions=['0', '1'])
     Params.setDefault(module, 'devdrive_inputs', '', desc="Experiment: drive letter of a Dev Drive (e.g. E) for the compilation inputs: the targeting packs (dotnet\\packs, the reference assemblies of every compilation) are mirrored to <drive>:\\hobl_devdrive\\packs and used through NetCoreTargetingPackRoot, and NUGET_PACKAGES points to <drive>:\\hobl_devdrive\\nuget\\packages (filled by the untimed restore). The SDK and the sources stay where they are. The copies are kept for later runs. Empty = unchanged.")
@@ -65,6 +66,50 @@ class NetAspire(core.app_scenario.Scenario):
         self.build_env = Params.get(self.module, 'build_env').strip()
         if self.build_env and not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*=[^,\s"]*(,[A-Za-z_][A-Za-z0-9_]*=[^,\s"]*)*', self.build_env):
             raise ValueError(f"{self.module}:build_env must be comma-separated NAME=VALUE pairs without spaces, got {self.build_env!r}.")
+        self.sdk_runtimeconfig = Params.get(self.module, 'sdk_runtimeconfig').strip()
+        if self.sdk_runtimeconfig:
+            entry = r'(msbuild|vbcs):([A-Za-z][A-Za-z0-9_.]*)=([A-Za-z0-9_.-]+)'
+            if not re.fullmatch(f'{entry}(,{entry})*', self.sdk_runtimeconfig):
+                raise ValueError(f"{self.module}:sdk_runtimeconfig must be comma-separated <msbuild|vbcs>:<configProperty>=<value> entries, values of [A-Za-z0-9_.-] only, got {self.sdk_runtimeconfig!r}.")
+            if Params.get(self.module, 'cpu_bench') == '1' or Params.get(self.module, 'oss_bench').strip():
+                raise ValueError(f"{self.module}:sdk_runtimeconfig applies to the Aspire build only; it cannot be combined with cpu_bench or oss_bench.")
+            # .NET 11 runtimeconfig knobs (case-sensitive; a misspelled one would be ignored silently): GC settings from
+            # src/coreclr/gc/gcconfig.h, thread pool settings from System.Private.CoreLib.
+            gc_knobs = ('Server Concurrent RetainVM NoAffinitize CpuGroup LargePages LOHThreshold HeapCount MaxHeapCount HeapAffinitizeMask '
+                        'HeapAffinitizeRanges HighMemoryPercent Gen0MaxBudget HeapHardLimit HeapHardLimitPercent RegionRange RegionSize '
+                        'UOHWaitBGCSizeIncPercent HeapHardLimitSOH HeapHardLimitLOH HeapHardLimitPOH HeapHardLimitSOHPercent '
+                        'HeapHardLimitLOHPercent HeapHardLimitPOHPercent ConserveMemory Name Path DynamicAdaptationMode DTargetTCP '
+                        'DGen0GrowthPercent DGen0GrowthMinFactor DGen0GrowthMaxFactor').split()
+            tp_knobs = ('UnfairSemaphoreSpinLimit UnfairSemaphoreWakeCooldown UseWindowsThreadPool MinThreads MaxThreads ThreadsToKeepAlive '
+                        'SpuriousDispatchNoSpinThreshold ThreadTimeoutMs DisableStarvationDetection DebugBreakOnWorkerStarvation '
+                        'EnableWorkerTracking IOCompletionPortCount ProcessorsPerIOPollerThread CpuUtilizationIntervalMs PrioritizationExperiment '
+                        'Blocking.CooperativeBlocking Blocking.DelayStepMs Blocking.IgnoreMemoryUsage Blocking.MaxDelayMs '
+                        'Blocking.ThreadsPerDelayStep_ProcCountFactor Blocking.ThreadsToAddWithoutDelay_ProcCountFactor HillClimbing.Bias '
+                        'HillClimbing.Disable HillClimbing.ErrorSmoothingFactor HillClimbing.GainExponent HillClimbing.MaxChangePerSample '
+                        'HillClimbing.MaxChangePerSecond HillClimbing.MaxSampleErrorPercent HillClimbing.MaxWaveMagnitude '
+                        'HillClimbing.SampleIntervalHigh HillClimbing.SampleIntervalLow HillClimbing.TargetSignalToNoiseRatio '
+                        'HillClimbing.WaveHistorySize HillClimbing.WaveMagnitudeMultiplier HillClimbing.WavePeriod').split()
+            build_env_names = {pair.split('=', 1)[0].lower() for pair in self.build_env.split(',') if pair}
+            seen = set()
+            for target, name, value in re.findall(entry, self.sdk_runtimeconfig):
+                if (target, name) in seen:
+                    raise ValueError(f"{self.module}:sdk_runtimeconfig sets {target}:{name} twice.")
+                seen.add((target, name))
+                if re.fullmatch(r'-?0[0-9]+', value):
+                    raise ValueError(f"{self.module}:sdk_runtimeconfig value {value!r} for {name} has a leading zero (octal or decimal?).")
+                gc_match, tp_match = re.fullmatch(r'System\.GC\.(.+)', name), re.fullmatch(r'System\.Threading\.ThreadPool\.(.+)', name)
+                if (gc_match and gc_match[1] not in gc_knobs) or (tp_match and tp_match[1] not in tp_knobs):
+                    raise ValueError(f"{self.module}:sdk_runtimeconfig: {name} is not a .NET 11 runtime setting (names are case-sensitive).")
+                # Variables that the runtime reads before the runtimeconfig.json value, in every process.
+                if gc_match:
+                    knob = {'HighMemoryPercent': 'GCHighMemPercent', 'UOHWaitBGCSizeIncPercent': 'UOHWaitBGCSizeIncPercent'}.get(gc_match[1], 'GC' + gc_match[1])
+                elif tp_match:
+                    knob = {'MinThreads': 'ThreadPool_ForceMinWorkerThreads', 'MaxThreads': 'ThreadPool_ForceMaxWorkerThreads'}.get(tp_match[1])
+                    knob = knob or ('HillClimbing_' + tp_match[1][13:] if tp_match[1].startswith('HillClimbing.') else 'ThreadPool_' + tp_match[1].split('.')[-1])
+                else:
+                    knob = None
+                if knob and {f'dotnet_{knob}'.lower(), f'complus_{knob}'.lower()} & build_env_names:
+                    raise ValueError(f"{self.module}:build_env sets DOTNET_/COMPlus_{knob}, which overrides sdk_runtimeconfig {target}:{name} in every process; use one of them.")
         self.vbcs_patch = Params.get(self.module, 'vbcs_patch').strip()
         if self.vbcs_patch not in ('0', '1', '2', '3', '4', '5'):
             raise ValueError(f"{self.module}:vbcs_patch must be 0, 1, 2, 3, 4 or 5, got {self.vbcs_patch!r}.")
@@ -183,6 +228,8 @@ class NetAspire(core.app_scenario.Scenario):
             run_args += f" -maxCpuCount {self.max_cpu_count}"
         if self.build_env:
             run_args += f" -buildEnv {self.build_env}"
+        if self.sdk_runtimeconfig:
+            run_args += f" -sdkRuntimeConfig {self.sdk_runtimeconfig}"
         if self.power_policy:
             run_args += f" -powerPolicy {self.power_policy}"
         priority_classes = {'belownormal': 'BelowNormal', 'abovenormal': 'AboveNormal'}

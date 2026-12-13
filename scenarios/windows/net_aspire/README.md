@@ -176,6 +176,33 @@ dotnet build Aspire.slnx --no-restore
 - Experiment: `net_aspire:max_cpu_count=N` (and `mac_net_aspire:max_cpu_count=N` on macOS) adds
   `-maxcpucount:N` to the timed build to limit MSBuild worker nodes. The default `0` keeps the
   MSBuild default of one node per logical CPU. No re-prep needed.
+- Experiment: `net_aspire:sdk_runtimeconfig=<target>:<configProperty>=<value>[,...]` applies .NET runtime settings to one
+  kind of build process only, where `build_env` (`DOTNET_*` variables) reaches every .NET process of the build. Each entry
+  is set in `runtimeOptions.configProperties` of the active SDK's runtimeconfig.json for the target (other content kept):
+  `msbuild` = `sdk\<version>\MSBuild.runtimeconfig.json`, read at startup by every `MSBuild.exe` (the apphost of
+  `MSBuild.dll`): the MSBuild server (`/nodemode:8`, scheduler and in-proc node) and the worker nodes (`/nodemode:1`), not
+  the `dotnet` CLI process (only the server's client); `vbcs` = `Roslyn\bincore\VBCSCompiler.runtimeconfig.json`, read by
+  every compiler server including the `vbcs_shards` servers, not by `csc.exe` fallbacks. Values `true`/`false` are written
+  as JSON booleans (the runtime compares them with `"true"`), integers as numbers, other `[A-Za-z0-9_.-]` text as strings;
+  `System.GC.*` and `System.Threading.ThreadPool.*` names are checked against the .NET 11 settings (case-sensitive).
+  Examples: `msbuild:System.Threading.ThreadPool.UnfairSemaphoreSpinLimit=0` (no spinning in the portable thread pool's
+  worker semaphore, default 1024), `msbuild:System.Threading.ThreadPool.UseWindowsThreadPool=true`,
+  `vbcs:System.GC.HeapCount=5,vbcs:System.GC.NoAffinitize=true` (5 server GC heaps per compiler server instead of one per
+  CPU, threads not bound to CPUs; a heap count also turns DATAS off),
+  `vbcs:System.GC.MaxHeapCount=5,vbcs:System.GC.NoAffinitize=true` (at most 5 heaps, DATAS stays on),
+  `vbcs:System.GC.Server=false`, `vbcs:System.GC.RetainVM=true`. Without `NoAffinitize`, heap N's GC thread is bound to
+  CPU N in every compiler server, so with fewer heaps all `vbcs_shards` servers share the same first CPUs. A
+  `DOTNET_`/`COMPlus_` variable for the same setting (in `build_env` or the environment) would override it in every process
+  (the runtime reads the variable first), so such a row is rejected. The run script backs up each original file to
+  `hobl_bin` (`net_aspire_sdk_runtimeconfig_<target>.txt` records the path, the original and the written SHA256 and the
+  write time), writes the file and stops the build servers and the SDK's remaining `MSBuild.exe` processes whenever a file
+  changes, before loop 1 restarts the build servers and runs clean/restore; later loops keep the file and reuse the
+  processes. The next run without an entry for a file and teardown restore the original (hash-checked). Every run logs each
+  file's state and `configProperties` (`-- SDK runtimeconfig msbuild: ...`), and after each build the MSBuild and compiler
+  server processes with their start times compared to the files' last write (the run fails if one started before), plus
+  their GC and thread pool threads by thread description, e.g. `.NET Server GC 20 [20 bound to one CPU]` per compiler
+  server (one thread per server GC heap) or `.NET TP Worker` per MSBuild process (none with `UseWindowsThreadPool`).
+  No re-prep needed.
 - Experiment: `net_aspire:vbcs_priority=belownormal` and/or `net_aspire:msbuild_priority=abovenormal` change process
   priority classes for the timed build, to test whether MSBuild's scheduling and IPC threads queue behind compiler
   threads. A watcher thread in the run script polls the process list every 50 ms (`EnumProcesses`, about 1-2 ms per

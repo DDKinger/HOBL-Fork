@@ -12,6 +12,11 @@ param(
     [switch]$skipPlaywrightBrowserInstall,
     [int]$maxCpuCount = 0,
     [string]$buildEnv = "",
+    # Comma-separated <target>:<configProperty>=<value> runtime settings for one kind of build process, written into the
+    # active SDK's runtimeconfig.json: msbuild = MSBuild.runtimeconfig.json (MSBuild server and worker nodes), vbcs =
+    # Roslyn\bincore\VBCSCompiler.runtimeconfig.json (compiler servers). Empty = the SDK's original files.
+    [ValidatePattern('^((msbuild|vbcs):[A-Za-z][A-Za-z0-9_.]*=[A-Za-z0-9_.-]+(,(msbuild|vbcs):[A-Za-z][A-Za-z0-9_.]*=[A-Za-z0-9_.-]+)*)?$')]
+    [string]$sdkRuntimeConfig = "",
     [ValidateSet("", "perf", "pcore")]
     [string]$powerPolicy = "",
     [switch]$shutdownBuildServers,
@@ -406,6 +411,454 @@ function shutdownBuildServers {
     # The MSBuild server, MSBuild nodes and VBCSCompiler outlive a build (and MSBuild keeps imported targets cached).
     dotnet build-server shutdown 2>&1 | ForEach-Object { "   $_" | log }
     stopCompilerServers
+}
+
+# -sdkRuntimeConfig: runtime settings for one kind of build process. DOTNET_* variables (build_env) reach every .NET process of
+# the build, while a runtimeconfig.json is read only by the processes of its app. Each entry <target>:<configProperty>=<value>
+# is set in runtimeOptions.configProperties of the active SDK's file for that target (all other content is kept):
+#   msbuild: sdk\<version>\MSBuild.runtimeconfig.json, read at startup by MSBuild.exe (the apphost of MSBuild.dll), i.e. the
+#            MSBuild server (/nodemode:8: the scheduler and the in-proc node) and the worker nodes (/nodemode:1). Not by the
+#            dotnet CLI process (dotnet.runtimeconfig.json), which is only the server's client.
+#   vbcs:    sdk\<version>\Roslyn\bincore\VBCSCompiler.runtimeconfig.json, read by every compiler server (VBCSCompiler.exe,
+#            one per -vbcsShards pipe name). Not by csc.exe fallbacks (csc.runtimeconfig.json).
+# The original file is backed up to hobl_bin and "<file>`t<original sha256>`t<written sha256>`t<written UTC>" is recorded in
+# a state file per target, so that the next run without an entry for that file and the teardown script restore it
+# (hash-checked). A process reads its runtimeconfig.json only at startup, so the build servers and the MSBuild.exe processes
+# of the SDK are stopped whenever a file changes, and the run fails if a process that ran the timed build started before its
+# file was last written.
+function getSdkRuntimeConfigRelativePath {
+    param([string]$label)
+    if ($label -eq "msbuild") { return "MSBuild.runtimeconfig.json" }
+    return "Roslyn\bincore\VBCSCompiler.runtimeconfig.json"
+}
+
+function getSdkRuntimeConfigPath {
+    param([string]$sdkDir, [string]$label)
+    return Join-Path $sdkDir (getSdkRuntimeConfigRelativePath $label)
+}
+
+# Returns the -sdkRuntimeConfig entries: Target, Name, Value and Json (the JSON literal written). true/false become booleans (the
+# runtime compares runtimeconfig booleans with "true"), integers numbers, anything else a string. Exits on a duplicate, or on a
+# number with a leading zero (the thread pool parses such a string as octal, the GC as decimal).
+function getSdkRuntimeConfigEntries {
+    $entries = @()
+    foreach ($item in @($sdkRuntimeConfig -split ',' | Where-Object { $_ })) {
+        if ($item -notmatch '^(msbuild|vbcs):([A-Za-z][A-Za-z0-9_.]*)=([A-Za-z0-9_.-]+)$') {
+            " ERROR - -sdkRuntimeConfig entries must be <msbuild|vbcs>:<configProperty>=<value>, got: $item" | log
+            Exit 1
+        }
+        $entry = [pscustomobject]@{ Target = $Matches[1].ToLowerInvariant(); Name = $Matches[2]; Value = $Matches[3]; Json = $null }
+        if (@($entries | Where-Object { $_.Target -eq $entry.Target -and $_.Name -eq $entry.Name }).Count -gt 0) {
+            " ERROR - -sdkRuntimeConfig sets $($entry.Target):$($entry.Name) twice" | log
+            Exit 1
+        }
+        if ($entry.Value -in "true", "false") {
+            $entry.Json = $entry.Value.ToLowerInvariant()
+        } elseif ($entry.Value -match '^-?(0|[1-9][0-9]*)$') {
+            $entry.Json = $entry.Value
+        } elseif ($entry.Value -match '^-?0[0-9]') {
+            " ERROR - -sdkRuntimeConfig value with a leading zero is ambiguous (octal or decimal): $item" | log
+            Exit 1
+        } else {
+            $entry.Json = "`"$($entry.Value)`""
+        }
+        $entries += $entry
+    }
+    return $entries
+}
+
+# Environment variables (DOTNET_ or COMPlus_ prefix) that the runtime reads before a configProperty, so that they would override
+# it in every process: GC settings System.GC.<X> <-> GC<X> (gcconfig.h; CLRConfig is checked before the runtimeconfig knob) and
+# thread pool settings System.Threading.ThreadPool.<X> <-> ThreadPool_<X> (System.Private.CoreLib; the variable is read first).
+function getSdkRuntimeConfigOverrides {
+    param([string]$name)
+    $knob = switch -Regex ($name) {
+        '^System\.GC\.HighMemoryPercent$' { "GCHighMemPercent"; break }
+        '^System\.GC\.UOHWaitBGCSizeIncPercent$' { "UOHWaitBGCSizeIncPercent"; break }
+        '^System\.GC\.(\w+)$' { "GC$($Matches[1])"; break }
+        '^System\.Threading\.ThreadPool\.MinThreads$' { "ThreadPool_ForceMinWorkerThreads"; break }
+        '^System\.Threading\.ThreadPool\.MaxThreads$' { "ThreadPool_ForceMaxWorkerThreads"; break }
+        '^System\.Threading\.ThreadPool\.HillClimbing\.(\w+)$' { "HillClimbing_$($Matches[1])"; break }
+        '^System\.Threading\.ThreadPool\.(?:Blocking\.)?(\w+)$' { "ThreadPool_$($Matches[1])"; break }
+    }
+    if (-not $knob) { return @() }
+    return @("DOTNET_$knob", "COMPlus_$knob")
+}
+
+# Returns the runtimeconfig.json text with the entries set in runtimeOptions.configProperties (indented, newlines as in the input;
+# without entries: the input in that form). Throws if the text is not a runtimeconfig.json.
+function getSdkRuntimeConfigText {
+    param([string]$text, [object[]]$entries)
+    $documentOptions = [System.Text.Json.JsonDocumentOptions]@{ CommentHandling = "Skip"; AllowTrailingCommas = $true }
+    # JsonObject is enumerable: keep it out of the pipeline (plain assignments only).
+    $root = [System.Text.Json.Nodes.JsonNode]::Parse($text, $null, $documentOptions)
+    $runtimeOptions = $null
+    if ($root -is [System.Text.Json.Nodes.JsonObject]) { $runtimeOptions = $root["runtimeOptions"] }
+    if ($runtimeOptions -isnot [System.Text.Json.Nodes.JsonObject]) { throw "it has no runtimeOptions object" }
+    $properties = $runtimeOptions["configProperties"]
+    if ($null -eq $properties) {
+        $properties = [System.Text.Json.Nodes.JsonObject]::new()
+        $runtimeOptions["configProperties"] = $properties
+    } elseif ($properties -isnot [System.Text.Json.Nodes.JsonObject]) {
+        throw "runtimeOptions.configProperties is not an object"
+    }
+    foreach ($entry in $entries) { $properties[$entry.Name] = [System.Text.Json.Nodes.JsonNode]::Parse($entry.Json) }
+    $serializerOptions = [System.Text.Json.JsonSerializerOptions]@{ WriteIndented = $true; Encoder = [System.Text.Encodings.Web.JavaScriptEncoder]::UnsafeRelaxedJsonEscaping }
+    $json = $root.ToJsonString($serializerOptions).Replace("`r`n", "`n")
+    if ($text.Contains("`r`n")) { $json = $json.Replace("`n", "`r`n") }
+    return $json
+}
+
+# Stops the processes that read the SDK's runtimeconfig.json files, so that the next build starts them with the current files:
+# build-server shutdown and any VBCSCompiler left (shutdownBuildServers), then the MSBuild.exe processes of this SDK that do not
+# exit (nodes that missed the shutdown request) and dotnet.exe processes running its MSBuild.dll as a node.
+function stopSdkBuildProcesses {
+    param([string]$sdkDir)
+    shutdownBuildServers
+    $msbuildExe = Join-Path $sdkDir "MSBuild.exe"
+    $msbuildDll = Join-Path $sdkDir "MSBuild.dll"
+    $processes = @(Get-Process -Name MSBuild -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $msbuildExe })
+    foreach ($p in @(Get-CimInstance Win32_Process -Filter "Name='dotnet.exe'" -ErrorAction SilentlyContinue)) {
+        if ("$($p.CommandLine)".Contains($msbuildDll) -and "$($p.CommandLine)" -match '/nodemode:') {
+            $processes += @(Get-Process -Id $p.ProcessId -ErrorAction SilentlyContinue)
+        }
+    }
+    $deadline = (Get-Date).AddSeconds(5)
+    foreach ($p in $processes) { $p.WaitForExit([int][math]::Max(0, ($deadline - (Get-Date)).TotalMilliseconds)) | Out-Null }
+    $left = @($processes | Where-Object { -not $_.HasExited })
+    if ($left.Count -gt 0) {
+        "   Stopping $($left.Count) remaining MSBuild process(es) of this SDK (PID $($left.Id -join ' '))" | log
+        $left | Stop-Process -Force -ErrorAction SilentlyContinue
+        foreach ($p in $left) { $p.WaitForExit(10000) | Out-Null }
+        $left = @($left | Where-Object { -not $_.HasExited })
+        if ($left.Count -gt 0) {
+            " ERROR - MSBuild process(es) of this SDK still running: PID $($left.Id -join ' ')" | log
+            Exit 1
+        }
+    }
+}
+
+# Puts back the SDK's original file recorded for label (msbuild or vbcs), hash-checked, after stopping the processes that read
+# it. Exits if that is not possible. -force: also over content that net_aspire did not write (a failed write of its own).
+function restoreSdkRuntimeConfig {
+    param([string]$label, [switch]$force)
+    $stateFile = "$scriptDrive\hobl_bin\net_aspire_sdk_runtimeconfig_$label.txt"
+    $backupFile = "$scriptDrive\hobl_bin\net_aspire_sdk_runtimeconfig_${label}_original.json"
+    if (-not (Test-Path $stateFile)) { return }
+    $target, $originalHash, $writtenHash, $null = (Get-Content $stateFile -Raw).Trim() -split "`t"
+    $relative = getSdkRuntimeConfigRelativePath $label
+    if (-not $originalHash -or -not $target.EndsWith("\$relative", [StringComparison]::OrdinalIgnoreCase)) {
+        " ERROR - Unexpected content in $stateFile" | log
+        Exit 1
+    }
+    "-- Restoring the SDK's original $relative (restarting build servers): $target" | log
+    if (-not (Test-Path (Split-Path $target -Parent))) {
+        "   The SDK is no longer installed; nothing to restore" | log
+        Remove-Item $stateFile, $backupFile -Force -ErrorAction SilentlyContinue
+        return
+    }
+    if (-not (Test-Path $backupFile) -or (Get-FileHash $backupFile -Algorithm SHA256).Hash -ne $originalHash) {
+        " ERROR - The backup $backupFile is missing or does not match the original sha256 $originalHash" | log
+        Exit 1
+    }
+    $currentHash = if (Test-Path $target) { (Get-FileHash $target -Algorithm SHA256).Hash } else { "" }
+    if (-not $force -and $currentHash -and $currentHash -ne $originalHash -and $currentHash -ne $writtenHash) {
+        " ERROR - $target changed since net_aspire wrote it (SDK repaired or updated?); not restoring the stale backup $backupFile" | log
+        Exit 1
+    }
+    stopSdkBuildProcesses -sdkDir $target.Substring(0, $target.Length - $relative.Length - 1)
+    if ($currentHash -ne $originalHash) {
+        try {
+            [IO.File]::WriteAllBytes($target, [IO.File]::ReadAllBytes($backupFile))
+        } catch {
+            " ERROR - Failed to restore $target : $($_.Exception.Message)" | log
+            Exit 1
+        }
+        if ((Get-FileHash $target -Algorithm SHA256).Hash -ne $originalHash) {
+            " ERROR - Restored $target does not match the original sha256 $originalHash" | log
+            Exit 1
+        }
+    }
+    Remove-Item $stateFile, $backupFile -Force
+}
+
+# Makes the SDK's file for label (msbuild or vbcs) carry the entries: the original with the entries set, or the original itself
+# if there are none or they change nothing. Stops the build processes whenever the file changes; exits on any inconsistency.
+function syncSdkRuntimeConfigFile {
+    param([string]$label, [string]$sdkDir, [object[]]$entries)
+    $target = getSdkRuntimeConfigPath $sdkDir $label
+    $stateFile = "$scriptDrive\hobl_bin\net_aspire_sdk_runtimeconfig_$label.txt"
+    $backupFile = "$scriptDrive\hobl_bin\net_aspire_sdk_runtimeconfig_${label}_original.json"
+    if ($entries.Count -eq 0 -or ((Test-Path $stateFile) -and ((Get-Content $stateFile -Raw).Trim() -split "`t")[0] -ne $target)) {
+        # No entry for this file, or written into another SDK: put the original back.
+        restoreSdkRuntimeConfig -label $label
+        if ($entries.Count -eq 0) { return }
+    }
+    if (-not (Test-Path $target)) {
+        " ERROR - $(getSdkRuntimeConfigRelativePath $label) not found in the SDK: $target" | log
+        Exit 1
+    }
+    $originalHash = $writtenHash = $null
+    if (Test-Path $stateFile) {
+        $null, $originalHash, $writtenHash, $null = (Get-Content $stateFile -Raw).Trim() -split "`t"
+        if (-not $originalHash -or -not (Test-Path $backupFile) -or (Get-FileHash $backupFile -Algorithm SHA256).Hash -ne $originalHash) {
+            " ERROR - The backup $backupFile is missing or does not match the original sha256 recorded in $stateFile" | log
+            Exit 1
+        }
+    }
+    $original = if ($originalHash) { $backupFile } else { $target }
+    try {
+        $bytes = [IO.File]::ReadAllBytes($original)
+        $bom = $bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF
+        $text = [IO.File]::ReadAllText($original)
+        $unchanged = getSdkRuntimeConfigText $text @()
+        $patched = getSdkRuntimeConfigText $text $entries
+    } catch {
+        " ERROR - -sdkRuntimeConfig cannot change $original : $($_.Exception.GetBaseException().Message)" | log
+        Exit 1
+    }
+    if ($patched -ceq $unchanged) {
+        "-- SDK runtimeconfig ${label}: the SDK's original already has $(($entries | ForEach-Object { "$($_.Name)=$($_.Json)" }) -join ', ')" | log
+        restoreSdkRuntimeConfig -label $label
+        return
+    }
+    $encoding = [Text.UTF8Encoding]::new($bom)
+    [byte[]]$patchedBytes = @($encoding.GetPreamble()) + @($encoding.GetBytes($patched))
+    $patchedHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($patchedBytes))
+    $currentHash = (Get-FileHash $target -Algorithm SHA256).Hash
+    if ($originalHash) {
+        if ($currentHash -eq $patchedHash) {
+            # Written by an earlier loop, which restarted the build processes (or by a run interrupted right after writing).
+            if ($writtenHash -ne $patchedHash) { Set-Content -Path $stateFile -Value "$target`t$originalHash`t$patchedHash`t$((Get-Item $target).LastWriteTimeUtc.ToString('o'))" -Encoding utf8 -NoNewline }
+            return
+        }
+        if ($currentHash -ne $originalHash -and $currentHash -ne $writtenHash) {
+            " ERROR - $target changed since net_aspire wrote it (SDK repaired or updated?); not using the stale backup $backupFile" | log
+            Exit 1
+        }
+    } else {
+        $originalHash = $currentHash
+        try {
+            Copy-Item $target $backupFile -Force -ErrorAction Stop
+        } catch {
+            " ERROR - Failed to back up $target : $($_.Exception.Message)" | log
+            Exit 1
+        }
+        # Record before changing the file so an interrupted run can still be restored.
+        Set-Content -Path $stateFile -Value "$target`t$originalHash`t" -Encoding utf8 -NoNewline
+    }
+    "-- SDK runtimeconfig ${label}: setting $(($entries | ForEach-Object { "$($_.Name)=$($_.Json)" }) -join ', ') in $target (restarting build servers)" | log
+    stopSdkBuildProcesses -sdkDir $sdkDir
+    try {
+        [IO.File]::WriteAllBytes($target, $patchedBytes)
+    } catch {
+        " ERROR - Failed to write $target : $($_.Exception.Message)" | log
+        restoreSdkRuntimeConfig -label $label -force
+        Exit 1
+    }
+    if ((Get-FileHash $target -Algorithm SHA256).Hash -ne $patchedHash) {
+        " ERROR - $target does not have the content written" | log
+        restoreSdkRuntimeConfig -label $label -force
+        Exit 1
+    }
+    # The write time is kept as well: other software may reset the file's timestamps later (seen once on a test VM).
+    Set-Content -Path $stateFile -Value "$target`t$originalHash`t$patchedHash`t$([DateTime]::UtcNow.ToString('o'))" -Encoding utf8 -NoNewline
+}
+
+# Applies -sdkRuntimeConfig at the start of every run (or restores what an earlier run changed) and logs the state and the
+# effective configProperties of both files, one line each.
+function syncSdkRuntimeConfig {
+    param([string]$sdkDir)
+    $entries = @(getSdkRuntimeConfigEntries)
+    if ($entries.Count -gt 0 -and -not ("System.Text.Json.Nodes.JsonNode" -as [type])) {
+        " ERROR - -sdkRuntimeConfig needs System.Text.Json.Nodes (PowerShell 7.2 or later); this is PowerShell $($PSVersionTable.PSVersion)" | log
+        Exit 1
+    }
+    $buildEnvNames = @($buildEnv -split ',' | Where-Object { $_ } | ForEach-Object { ($_ -split '=', 2)[0] })
+    foreach ($entry in $entries) {
+        foreach ($name in @(getSdkRuntimeConfigOverrides $entry.Name)) {
+            if ($buildEnvNames -contains $name -or $null -ne [Environment]::GetEnvironmentVariable($name)) {
+                " ERROR - $name (build_env or the environment) would override $($entry.Target):$($entry.Name) in every process; remove one of them" | log
+                Exit 1
+            }
+        }
+    }
+    foreach ($label in "msbuild", "vbcs") {
+        syncSdkRuntimeConfigFile -label $label -sdkDir $sdkDir -entries @($entries | Where-Object { $_.Target -eq $label })
+    }
+    foreach ($label in "msbuild", "vbcs") {
+        $target = getSdkRuntimeConfigPath $sdkDir $label
+        if (-not (Test-Path $target)) {
+            "-- SDK runtimeconfig ${label}: $target not found" | log
+            continue
+        }
+        $state = if (Test-Path "$scriptDrive\hobl_bin\net_aspire_sdk_runtimeconfig_$label.txt") { "written by sdk_runtimeconfig" } else { "SDK original" }
+        try {
+            $properties = (Get-Content $target -Raw | ConvertFrom-Json).runtimeOptions.configProperties | ConvertTo-Json -Compress -Depth 5
+        } catch {
+            $properties = "unreadable"
+        }
+        "-- SDK runtimeconfig ${label}: $state, $target sha256=$((Get-FileHash $target -Algorithm SHA256).Hash) last written $((Get-Item $target).LastWriteTimeUtc.ToString('o')); configProperties=$(if ($properties) { $properties } else { '{}' })" | log
+    }
+}
+
+# MSBuild.exe and VBCSCompiler.exe processes of the SDK (Id, Name, StartUtc), taken just before the timed build for the check that
+# every process that ran it started after the runtimeconfig.json it read was last written.
+function getSdkBuildProcessStarts {
+    param([string]$sdkDir)
+    $images = @((Join-Path $sdkDir "MSBuild.exe"), (Join-Path $sdkDir "Roslyn\bincore\VBCSCompiler.exe"))
+    $result = @()
+    foreach ($p in @(Get-Process -Name MSBuild, VBCSCompiler -ErrorAction SilentlyContinue)) {
+        try {
+            if ($images -contains $p.Path) { $result += [pscustomobject]@{ Id = $p.Id; Name = $p.ProcessName; StartUtc = $p.StartTime.ToUniversalTime() } }
+        } catch {
+            # exited
+        }
+    }
+    return $result
+}
+
+function addThreadSummaryType {
+    if ("HoblThreadSummary" -as [type]) { return }
+    Add-Type -ErrorAction Stop -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+
+public static class HoblThreadSummary
+{
+    [StructLayout(LayoutKind.Sequential)]
+    struct GROUP_AFFINITY { public UIntPtr Mask; public ushort Group, Reserved0, Reserved1, Reserved2; }
+
+    const int THREAD_QUERY_LIMITED_INFORMATION = 0x0800;
+    [DllImport("kernel32.dll")] static extern IntPtr OpenThread(int access, bool inherit, int threadId);
+    [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
+    [DllImport("kernel32.dll")] static extern int GetThreadDescription(IntPtr thread, out IntPtr description);
+    [DllImport("kernel32.dll")] static extern IntPtr LocalFree(IntPtr memory);
+    [DllImport("kernel32.dll")] static extern bool GetThreadGroupAffinity(IntPtr thread, out GROUP_AFFINITY affinity);
+
+    // Per thread description that starts with ".NET " (threads named by the .NET runtime): { threads, threads bound to a single
+    // CPU }; "*" = all threads of the process. Null if the process is gone.
+    public static Dictionary<string, int[]> Get(int pid)
+    {
+        var result = new Dictionary<string, int[]>(StringComparer.Ordinal);
+        try
+        {
+            using (Process process = Process.GetProcessById(pid))
+            {
+                foreach (ProcessThread thread in process.Threads)
+                {
+                    string name = null;
+                    bool oneCpu = false;
+                    IntPtr handle = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, false, thread.Id);
+                    if (handle != IntPtr.Zero)
+                    {
+                        IntPtr description;
+                        if (GetThreadDescription(handle, out description) >= 0 && description != IntPtr.Zero)
+                        {
+                            name = Marshal.PtrToStringUni(description);
+                            LocalFree(description);
+                        }
+                        GROUP_AFFINITY affinity;
+                        if (GetThreadGroupAffinity(handle, out affinity))
+                        {
+                            ulong mask = affinity.Mask.ToUInt64();
+                            oneCpu = mask != 0 && (mask & (mask - 1)) == 0;
+                        }
+                        CloseHandle(handle);
+                    }
+                    Count(result, "*", oneCpu);
+                    if (name != null && name.StartsWith(".NET ", StringComparison.Ordinal)) Count(result, name, oneCpu);
+                }
+            }
+        }
+        catch (ArgumentException) { return null; }
+        catch (InvalidOperationException) { return null; }
+        return result;
+    }
+
+    static void Count(Dictionary<string, int[]> counts, string key, bool oneCpu)
+    {
+        int[] value;
+        if (!counts.TryGetValue(key, out value)) counts[key] = value = new int[2];
+        value[0]++;
+        if (oneCpu) value[1]++;
+    }
+}
+'@
+}
+
+# "threads <n>, <.NET thread name> <n> [<k> bound to one CPU], ..." for one process; for several the totals with the range per
+# process. Only the GC and thread pool threads (.NET Server GC, .NET BGC, .NET TP *).
+function formatThreadSummary {
+    param([object[]]$summaries)
+    $names = @($summaries | ForEach-Object { $_.Keys } | Where-Object { $_ -match '^\.NET (Server GC|BGC|TP )' } | Sort-Object -Unique)
+    $parts = foreach ($name in @("*") + $names) {
+        $counts = @($summaries | ForEach-Object { if ($_.ContainsKey($name)) { $_[$name][0] } else { 0 } })
+        $bound = ($summaries | ForEach-Object { if ($_.ContainsKey($name)) { $_[$name][1] } else { 0 } } | Measure-Object -Sum).Sum
+        $text = "$(if ($name -eq '*') { 'threads' } else { $name }) $(($counts | Measure-Object -Sum).Sum)"
+        if ($summaries.Count -gt 1) { $text += " ($(($counts | Measure-Object -Minimum).Minimum)-$(($counts | Measure-Object -Maximum).Maximum) per process)" }
+        if ($name -ne "*" -and $bound -gt 0) { $text += " [$bound bound to one CPU]" }
+        $text
+    }
+    return $parts -join ", "
+}
+
+# After the timed build: logs which MSBuild and compiler server processes ran it, when they started compared with the last write
+# of the runtimeconfig.json they read, and their .NET runtime threads by thread description (".NET Server GC" = one per server GC
+# heap, bound to one CPU each unless System.GC.NoAffinitize; ".NET TP Worker" = portable thread pool workers, none with
+# UseWindowsThreadPool). Returns $false if a process alive at the start or the end of the build started before its file was
+# last written, i.e. may run with other settings.
+function logSdkRuntimeConfigEvidence {
+    param([string]$sdkDir, [object[]]$before)
+    # Last write of each file: its timestamp, or the write time recorded in the state file if that is later.
+    $written = @{}
+    foreach ($label in "msbuild", "vbcs") {
+        $file = getSdkRuntimeConfigPath $sdkDir $label
+        $time = if (Test-Path $file) { (Get-Item $file).LastWriteTimeUtc } else { [DateTime]::MinValue }
+        $stateFile = "$scriptDrive\hobl_bin\net_aspire_sdk_runtimeconfig_$label.txt"
+        $recorded = if (Test-Path $stateFile) { ((Get-Content $stateFile -Raw).Trim() -split "`t")[3] } else { $null }
+        $recordedUtc = [DateTime]::MinValue
+        if ($recorded -and [DateTime]::TryParse($recorded, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind, [ref]$recordedUtc)) {
+            $recordedUtc = $recordedUtc.ToUniversalTime()
+            if ($recordedUtc -gt $time) { $time = $recordedUtc }
+        }
+        $written[$(if ($label -eq "msbuild") { "MSBuild" } else { "VBCSCompiler" })] = $time
+    }
+    $images = @((Join-Path $sdkDir "MSBuild.exe"), (Join-Path $sdkDir "Roslyn\bincore\VBCSCompiler.exe"))
+    $after = @(Get-CimInstance Win32_Process -Filter "Name='MSBuild.exe' OR Name='VBCSCompiler.exe'" -ErrorAction SilentlyContinue |
+        Where-Object { $images -contains $_.ExecutablePath } | ForEach-Object {
+            $role = if ($_.Name -eq "VBCSCompiler.exe") { "compiler server" } elseif ($_.CommandLine -match '/nodemode:8') { "MSBuild server" } elseif ($_.CommandLine -match '/nodemode:1\b') { "worker node" } else { "other MSBuild" }
+            [pscustomobject]@{ Id = [int]$_.ProcessId; Name = $_.Name -replace '\.exe$', ''; Role = $role; StartUtc = $_.CreationDate.ToUniversalTime()
+                Pipe = if ($_.CommandLine -match '-pipename:([^"\s]+)') { $Matches[1] } else { "" } }
+        })
+    $before = @($before | Where-Object { $_ })
+    $all = @($after) + @($before | Where-Object { $_.Id -notin $after.Id })
+    $late = @($all | Where-Object { $_.StartUtc -lt $written[$_.Name] })
+    $ranges = @(foreach ($role in "MSBuild server", "worker node", "other MSBuild", "compiler server") {
+        $group = @($after | Where-Object { $_.Role -eq $role } | Sort-Object StartUtc)
+        if ($group.Count -gt 0) { "$($group.Count) $role(s) started $($group[0].StartUtc.ToString('HH:mm:ss.fff'))-$($group[-1].StartUtc.ToString('HH:mm:ss.fff'))Z" }
+    })
+    "-- sdk_runtimeconfig evidence: MSBuild.runtimeconfig.json last written $($written.MSBuild.ToString('o')), VBCSCompiler.runtimeconfig.json last written $($written.VBCSCompiler.ToString('o')); alive after the build: $(if ($ranges.Count -gt 0) { $ranges -join ', ' } else { 'none' }); alive at build start: $($before.Count); started before their runtimeconfig.json was last written: $($late.Count) of $($all.Count)" | log
+    try {
+        addThreadSummaryType
+        foreach ($role in "MSBuild server", "worker node", "other MSBuild") {
+            $group = @($after | Where-Object { $_.Role -eq $role })
+            $summaries = @($group | ForEach-Object { [HoblThreadSummary]::Get($_.Id) } | Where-Object { $_ })
+            if ($summaries.Count -gt 0) { "-- sdk_runtimeconfig threads: $($group.Count) $role(s) (PID $($group.Id -join ' ')): $(formatThreadSummary $summaries)" | log }
+        }
+        foreach ($p in @($after | Where-Object { $_.Role -eq "compiler server" })) {
+            $summary = [HoblThreadSummary]::Get($p.Id)
+            if ($summary) { "-- sdk_runtimeconfig threads: compiler server PID $($p.Id) ($($p.Pipe)): $(formatThreadSummary @($summary))" | log }
+        }
+    } catch {
+        "-- sdk_runtimeconfig threads: not available ($($_.Exception.Message -replace 'Exception', 'error'))" | log
+    }
+    foreach ($p in $late) {
+        " ERROR - $($p.Name) PID $($p.Id) started $($p.StartUtc.ToString('o')), before its runtimeconfig.json was last written ($($written[$p.Name].ToString('o')))" | log
+    }
+    return $late.Count -eq 0
 }
 
 # -cscYield patches the CoreCompile target in the SDK's Roslyn\Microsoft.CSharp.Core.targets so that the Csc task yields its
@@ -1171,6 +1624,12 @@ if (Test-Path $vbcsDll) {
     "-- VBCSCompiler.dll: $([Diagnostics.FileVersionInfo]::GetVersionInfo($vbcsDll).ProductVersion) sha256=$((Get-FileHash $vbcsDll -Algorithm SHA256).Hash)" | log
 }
 
+# Optional: runtime settings for the MSBuild processes or the compiler servers only, in the SDK's runtimeconfig.json files
+# (experiment). Before the build servers are restarted for loop 1 and before clean/restore start new ones; later loops keep the
+# files and reuse the processes. Without -sdkRuntimeConfig, restore the originals left by an earlier run.
+$sdkRuntimeConfigSdkDir = Split-Path (Split-Path $roslynDir -Parent) -Parent
+syncSdkRuntimeConfig -sdkDir $sdkRuntimeConfigSdkDir
+
 # Optional: Csc yields its MSBuild node while compiling (experiment). Without -cscYield, restore the original left by an earlier run.
 $cscTargets = Join-Path (Split-Path $roslynDir -Parent) "Microsoft.CSharp.Core.targets"
 if ($cscYield) {
@@ -1553,6 +2012,7 @@ if ($etwBuildTrace) {
     & wpr.exe -marker "build_start" 2>&1 | Out-Null
     "-- ETW build trace started: wpr -start $etwBuildTrace -filemode" | log
 }
+$sdkRuntimeConfigBefore = getSdkBuildProcessStarts -sdkDir $sdkRuntimeConfigSdkDir
 $cpuAccount = if ($cpuAccountLoop -gt 0) { startCpuAccount } else { $null }
 "-- net_aspire build started" | log
 Write-RunPhaseMarker "phase.run_prep.end"
@@ -1589,6 +2049,8 @@ if ($etwBuildTraceFile) {
 }
 check($buildExitCode)
 if (-not $cpuAccountOk) { check(1) }
+# Evidence for -sdkRuntimeConfig (also without it, for comparison): the processes that ran the build read the current files.
+if (-not (logSdkRuntimeConfigEvidence -sdkDir $sdkRuntimeConfigSdkDir -before $sdkRuntimeConfigBefore)) { check(1) }
 if (-not $srvopsBench) {
     # With -srvopsBench they stay until the replay at the end, which runs under the build's conditions.
     removeDefenderExclusions

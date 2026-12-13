@@ -85,6 +85,56 @@ if (Test-Path $powerStateFile) {
     if (-not $failed) { Remove-Item $powerStateFile -Force }
 }
 
+# Safety net: restore the SDK runtimeconfig.json files changed by a net_aspire_run.ps1 -sdkRuntimeConfig run
+# (MSBuild.runtimeconfig.json, Roslyn\bincore\VBCSCompiler.runtimeconfig.json; state file
+# "<file>`t<original sha256>`t<written sha256>`t<written UTC>"), hash-checked, after stopping the processes that read them at
+# startup (the compiler servers and the SDK's MSBuild.exe).
+function restoreSdkRuntimeConfigs {
+    foreach ($label in "msbuild", "vbcs") {
+        $stateFile = "$scriptDrive\hobl_bin\net_aspire_sdk_runtimeconfig_$label.txt"
+        $backupFile = "$scriptDrive\hobl_bin\net_aspire_sdk_runtimeconfig_${label}_original.json"
+        if (-not (Test-Path $stateFile)) { continue }
+        $target, $originalHash, $writtenHash, $null = (Get-Content $stateFile -Raw).Trim() -split "`t"
+        "-- Restoring the SDK's original $(Split-Path $target -Leaf): $target" | log
+        if (-not (Test-Path (Split-Path $target -Parent))) {
+            "   The SDK is no longer installed; nothing to restore" | log
+            Remove-Item $stateFile, $backupFile -Force -ErrorAction SilentlyContinue
+            continue
+        }
+        if (-not $originalHash -or -not (Test-Path $backupFile) -or (Get-FileHash $backupFile -Algorithm SHA256).Hash -ne $originalHash) {
+            " ERROR - The backup $backupFile is missing or does not match the original sha256 recorded in $stateFile" | log
+            continue
+        }
+        $currentHash = if (Test-Path $target) { (Get-FileHash $target -Algorithm SHA256).Hash } else { "" }
+        if ($currentHash -and $currentHash -ne $originalHash -and $currentHash -ne $writtenHash) {
+            " ERROR - $target changed since net_aspire wrote it (SDK repaired or updated?); not restoring the stale backup $backupFile" | log
+            continue
+        }
+        dotnet build-server shutdown 2>&1 | Out-Null
+        # Compiler servers started for -vbcsShards pipe names and MSBuild nodes that missed the shutdown request keep running.
+        $sdkDir = if ($label -eq "msbuild") { Split-Path $target -Parent } else { $target -replace '\\Roslyn\\bincore\\[^\\]+$', '' }
+        $msbuildExe = Join-Path $sdkDir "MSBuild.exe"
+        $processes = @(Get-Process -Name VBCSCompiler -ErrorAction SilentlyContinue) +
+            @(Get-Process -Name MSBuild -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $msbuildExe })
+        if ($processes.Count -gt 0) {
+            "   Stopping $($processes.Count) remaining VBCSCompiler/MSBuild process(es)" | log
+            $processes | Stop-Process -Force -ErrorAction SilentlyContinue
+            $processes | ForEach-Object { $_.WaitForExit(10000) | Out-Null }
+        }
+        try {
+            if ($currentHash -ne $originalHash) { [IO.File]::WriteAllBytes($target, [IO.File]::ReadAllBytes($backupFile)) }
+            if ((Get-FileHash $target -Algorithm SHA256).Hash -eq $originalHash) {
+                Remove-Item $stateFile, $backupFile -Force
+            } else {
+                " ERROR - Restored $target does not match the original sha256 $originalHash" | log
+            }
+        } catch {
+            " ERROR - Failed to restore $target : $($_.Exception.Message)" | log
+        }
+    }
+}
+restoreSdkRuntimeConfigs
+
 # Safety net: restore the SDK's VBCSCompiler.dll replaced by a net_aspire_run.ps1 -vbcsPatch run.
 $vbcsStateFile = "$scriptDrive\hobl_bin\net_aspire_vbcs_patch.txt"
 $vbcsBackupFile = "$scriptDrive\hobl_bin\net_aspire_vbcs_original.dll"
