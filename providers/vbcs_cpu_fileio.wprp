@@ -1,0 +1,72 @@
+<?xml version='1.0' encoding='utf-8' standalone='yes'?>
+<!--
+  CPU, scheduling and file I/O of .NET builds (net_aspire compiler-server analysis):
+  sampled CPU, context switches and ready threads with stacks, file I/O (with stacks on creates, which include
+  attribute queries such as NtQueryFullAttributesFile), disk I/O, hard faults, and .NET runtime + rundown events for
+  managed method names. Larger buffers than GeneralProfile, so a ~60 s build on 20 cores loses fewer events.
+-->
+<WindowsPerformanceRecorder Author="net_aspire" Comments="CPU, scheduling and file I/O of .NET builds" Version="1.0">
+  <Profiles>
+    <SystemCollector Id="SystemCollector_VbcsCpuFileIo" Name="NT Kernel Logger">
+      <!-- 1 MB * 1024 buffers = 1 GB -->
+      <BufferSize Value="1024"/>
+      <Buffers Value="1024"/>
+    </SystemCollector>
+
+    <EventCollector Id="EventCollector_VbcsCpuFileIo" Name="net_aspire .NET Event Collector">
+      <!-- 1 MB * 256 buffers = 256 MB -->
+      <BufferSize Value="1024"/>
+      <Buffers Value="256"/>
+    </EventCollector>
+
+    <SystemProvider Id="SystemProvider_VbcsCpuFileIo">
+      <Keywords>
+        <Keyword Value="ProcessThread"/>
+        <Keyword Value="Loader"/>
+        <Keyword Value="CSwitch"/>
+        <Keyword Value="ReadyThread"/>
+        <Keyword Value="SampledProfile"/>
+        <Keyword Value="FileIO"/>
+        <Keyword Value="FileIOInit"/>
+        <Keyword Value="DiskIO"/>
+        <Keyword Value="HardFaults"/>
+      </Keywords>
+      <Stacks>
+        <Stack Value="CSwitch"/>
+        <Stack Value="ReadyThread"/>
+        <Stack Value="SampledProfile"/>
+        <Stack Value="FileCreate"/>
+      </Stacks>
+    </SystemProvider>
+
+    <!-- Microsoft-Windows-DotNETRuntime: GC (0x1), Loader (0x8), JIT (0x10), NGen/ReadyToRun (0x20) -->
+    <EventProvider Id="EventProvider_DotNETRuntime" Name="e13c0d23-ccbc-4e12-931b-d9cc2eee27e4" Level="5">
+      <Keywords>
+        <Keyword Value="0x39"/>
+      </Keywords>
+    </EventProvider>
+
+    <!-- Microsoft-Windows-DotNETRuntimeRundown: loaded modules and methods at the end of the trace -->
+    <EventProvider Id="EventProvider_DotNETRuntimeRundown" Name="a669021c-c450-4609-a035-5af59af4df18" Level="5">
+      <CaptureStateOnSave>
+        <Keyword Value="0x20118"/>
+      </CaptureStateOnSave>
+    </EventProvider>
+
+    <Profile Id="VbcsCpuFileIo.Verbose.File" Name="VbcsCpuFileIo" Description="CPU, scheduling and file I/O of .NET builds" DetailLevel="Verbose" LoggingMode="File">
+      <Collectors>
+        <SystemCollectorId Value="SystemCollector_VbcsCpuFileIo">
+          <SystemProviderId Value="SystemProvider_VbcsCpuFileIo"/>
+        </SystemCollectorId>
+        <EventCollectorId Value="EventCollector_VbcsCpuFileIo">
+          <EventProviders>
+            <EventProviderId Value="EventProvider_DotNETRuntime"/>
+            <EventProviderId Value="EventProvider_DotNETRuntimeRundown"/>
+          </EventProviders>
+        </EventCollectorId>
+      </Collectors>
+    </Profile>
+
+    <Profile Id="VbcsCpuFileIo.Verbose.Memory" Base="VbcsCpuFileIo.Verbose.File" Name="VbcsCpuFileIo" Description="CPU, scheduling and file I/O of .NET builds" DetailLevel="Verbose" LoggingMode="Memory"/>
+  </Profiles>
+</WindowsPerformanceRecorder>

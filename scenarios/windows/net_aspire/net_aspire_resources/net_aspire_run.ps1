@@ -30,6 +30,9 @@ param(
     [switch]$roslynLog,
     [switch]$codegenRelease,
     [switch]$catalogSkip,
+    # Drive letter of a Dev Drive for the compilation inputs (targeting packs, NuGet cache). Empty = unchanged.
+    [ValidatePattern('^[A-Za-z]?$')]
+    [string]$devDriveInputs = "",
     [switch]$cpuBench,
     [string]$ossBench = "",
     [int]$ossBenchPerBlock = 2,
@@ -922,6 +925,36 @@ if ($ossBench) {
     Exit 0
 }
 
+# ============================================================================
+# Optional: compilation inputs on a Dev Drive (experiment)
+# ============================================================================
+$devDrivePacks = $null
+if ($devDriveInputs) {
+    # Most references of every compilation are targeting-pack assemblies (dotnet\packs) or NuGet packages. Their copies
+    # on a Dev Drive (ReFS, only allowed file-system filters attached) are used through NetCoreTargetingPackRoot and
+    # NUGET_PACKAGES; the SDK itself (MSBuild, Roslyn, runtime) and the sources stay where they are.
+    $volume = Get-Volume -DriveLetter $devDriveInputs -ErrorAction SilentlyContinue
+    if (-not $volume) {
+        " ERROR - Dev Drive ${devDriveInputs}: not found" | log
+        Exit 1
+    }
+    "-- Dev Drive ${devDriveInputs}: $($volume.FileSystem), $([math]::Round($volume.Size / 1GB)) GB, $([math]::Round($volume.SizeRemaining / 1GB)) GB free" | log
+    "-- fsutil devdrv query ${devDriveInputs}: $(((fsutil devdrv query "${devDriveInputs}:" 2>&1) | ForEach-Object { "$_".Trim() } | Where-Object { $_ }) -join '; ')" | log
+    $devDriveRoot = "${devDriveInputs}:\hobl_devdrive"
+    $devDrivePacks = "$devDriveRoot\packs"
+    $copyTime = Measure-Command { robocopy "$dotnetRoot\packs" $devDrivePacks /MIR /MT:16 /R:2 /W:1 /NFL /NDL /NJH /NJS /NP | Out-Null }
+    $robocopyExit = $LASTEXITCODE
+    if ($robocopyExit -ge 8) {
+        " ERROR - Copying $dotnetRoot\packs to $devDrivePacks failed (robocopy exit $robocopyExit)" | log
+        Exit 1
+    }
+    # The NuGet cache is filled by the (untimed) restore of the first loop, as on a developer machine.
+    $env:NetCoreTargetingPackRoot = $devDrivePacks
+    $env:NUGET_PACKAGES = "$devDriveRoot\nuget\packages"
+    New-Item -ItemType Directory -Force $env:NUGET_PACKAGES | Out-Null
+    "-- Dev Drive inputs: NetCoreTargetingPackRoot=$devDrivePacks (robocopy exit $robocopyExit, $([math]::Round($copyTime.TotalSeconds))s); NUGET_PACKAGES=$($env:NUGET_PACKAGES)" | log
+}
+
 # Increase Playwright browser download timeout (default is too short for slow CDN)
 $env:PLAYWRIGHT_DOWNLOAD_CONNECTION_TIMEOUT = "300000"
 "-- Set PLAYWRIGHT_DOWNLOAD_CONNECTION_TIMEOUT=300000 (5 minutes)" | log
@@ -938,7 +971,7 @@ if ($defenderExclusion) {
         " ERROR - Could not determine the NuGet global-packages folder: $nugetLocals" | log
         Exit 1
     }
-    $exclusionPaths = @($aspireDir, $nugetPackagesDir, (Split-Path $dotnetCmd.Source -Parent)) | ForEach-Object { $_.TrimEnd('\') }
+    $exclusionPaths = @($aspireDir, $nugetPackagesDir, (Split-Path $dotnetCmd.Source -Parent), $devDrivePacks) | Where-Object { $_ } | ForEach-Object { $_.TrimEnd('\') }
     foreach ($p in $exclusionPaths) {
         if (-not (Test-Path $p)) {
             " ERROR - Defender exclusion path not found: $p" | log
@@ -1044,6 +1077,17 @@ check($lastexitcode)
 dotnet restore Aspire.slnx > "$logDir\net_aspire_restore.log" 2>&1
 check($lastexitcode)
 "-- net_aspire restore completed" | log
+if ($devDriveInputs) {
+    # Evidence: the repo (Arcade, NuGet.config) must not override the Dev Drive locations.
+    $probe = (dotnet msbuild src\Aspire.Hosting\Aspire.Hosting.csproj -getProperty:NetCoreTargetingPackRoot -getProperty:NuGetPackageRoot -nologo 2>&1) -join "`n"
+    try { $props = ($probe | ConvertFrom-Json).Properties } catch { $props = $null }
+    "-- Dev Drive evidence: NetCoreTargetingPackRoot=$($props.NetCoreTargetingPackRoot); NuGetPackageRoot=$($props.NuGetPackageRoot)" | log
+    if (-not $props -or -not "$($props.NetCoreTargetingPackRoot)".StartsWith($devDrivePacks, [StringComparison]::OrdinalIgnoreCase) -or
+        -not "$($props.NuGetPackageRoot)".StartsWith("${devDriveInputs}:\", [StringComparison]::OrdinalIgnoreCase)) {
+        " ERROR - Compilation inputs are not on the Dev Drive: $probe" | log
+        Exit 1
+    }
+}
 
 # ============================================================================
 # Build phase (timed)

@@ -91,6 +91,13 @@ dotnet build Aspire.slnx --no-restore
   `net_aspire_resources\catalog_skip.targets` redefines the target empty, which also removes its AfterTargets hook. With
   `codegen_release=1` as well, the run script writes `hobl_bin\net_aspire_after_dbt.targets` importing both files. Evidence:
   `GenerateCatalogFiles skipped: 0 catalog file(s) generated in this build`.
+- Experiment: `net_aspire:devdrive_inputs=E` puts the compilation inputs on the Dev Drive E: (ReFS; only allowed file-system
+  filters attach): `dotnet\packs` (the targeting-pack reference assemblies of every compilation) is mirrored to
+  `E:\hobl_devdrive\packs` and used through `NetCoreTargetingPackRoot`, and `NUGET_PACKAGES=E:\hobl_devdrive\nuget\packages` is
+  filled by the untimed restore. The SDK (MSBuild, Roslyn, runtime) and the sources stay on their volume, so MSBuild node
+  reuse is unaffected. Defender path exclusions include both copies. Evidence after the restore:
+  `Dev Drive evidence: NetCoreTargetingPackRoot=...; NuGetPackageRoot=...` (the run fails if either is not on the Dev Drive).
+  The copies stay on E: for later runs.
 - Diagnostics: `net_aspire:roslyn_log=1` sets `RoslynCommandLineLogFile` so the compiler-server client (Csc task) and the
   servers write timestamped per-request logs (`server.<pid>.log`) to `<drive>\hobl_bin\net_aspire_roslynlog`; they are copied to
   `hobl_data\roslynlog` after each build (the servers keep them open, which HOBL's upload cannot read). About 27 MB per build;

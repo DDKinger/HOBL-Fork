@@ -30,6 +30,7 @@ class NetAspire(core.app_scenario.Scenario):
     Params.setDefault(module, 'build_env', '', desc="Experiment: comma-separated NAME=VALUE environment variables for clean/restore/build, e.g. DOTNET_ThreadPool_UnfairSemaphoreSpinLimit=0. Build servers are restarted before the first loop so they pick the values up.")
     Params.setDefault(module, 'vbcs_patch', '0', desc="Experiment: swap in a patched SDK 11.0.100 compiler server (net_aspire_resources\\vbcs_patch) whose BuildRequest.ReadAsync reads the whole request before parsing: 1 = into new byte[length] (VBCSCompiler.dll), 2 = into a buffer rented from ArrayPool<byte>.Shared (VBCSCompiler.pooled.dll), 3 = control: the same sources and build without the fix (VBCSCompiler.rebuilt.dll; separates the fix from the rebuild, which is IL-only while the SDK's original is ReadyToRun). The SDK's original file is restored by the next run without this option and by teardown.", valOptions=['0', '1', '2', '3'])
     Params.setDefault(module, 'codegen_release', '0', desc="Experiment: compile the repo's build-time code generators (ConfigurationSchemaGenerator, Aspire.Hosting.Native.CodeGeneration and the projects they load) optimized and without DEBUG as in a Release build, keeping their Debug output paths (net_aspire_resources\\codegen_release.targets via CustomAfterDirectoryBuildTargets). The Debug build runs them with dotnet exec about 74 times per build.", valOptions=['0', '1'])
+    Params.setDefault(module, 'devdrive_inputs', '', desc="Experiment: drive letter of a Dev Drive (e.g. E) for the compilation inputs: the targeting packs (dotnet\\packs, the reference assemblies of every compilation) are mirrored to <drive>:\\hobl_devdrive\\packs and used through NetCoreTargetingPackRoot, and NUGET_PACKAGES points to <drive>:\\hobl_devdrive\\nuget\\packages (filled by the untimed restore). The SDK and the sources stay where they are. The copies are kept for later runs. Empty = unchanged.")
     Params.setDefault(module, 'catalog_skip', '0', desc="Experiment: do not run Aspire.ProjectTemplates' GenerateCatalogFiles (Windows-only PowerShell + makecat.exe step whose .cat is signed only by the official build), via net_aspire_resources\\catalog_skip.targets (empty redefinition, imported through CustomAfterDirectoryBuildTargets).", valOptions=['0', '1'])
     Params.setDefault(module, 'roslyn_log', '0', desc="Diagnostics: Roslyn compiler-server client/server logs (RoslynCommandLineLogFile) for every compile, written outside hobl_data while the servers hold them open and copied to hobl_data\\roslynlog after each build (about 27 MB per build). Adds a little overhead; not for timing rows.", valOptions=['0', '1'])
     Params.setDefault(module, 'cpu_bench', '0', desc="Experiment: run the CPU benchmark (net_aspire_resources\\cpu_bench, same IL as on macOS) in each loop instead of clean/restore/build.", valOptions=['0', '1'])
@@ -92,6 +93,11 @@ class NetAspire(core.app_scenario.Scenario):
         self.roslyn_log = Params.get(self.module, 'roslyn_log') == '1'
         self.codegen_release = Params.get(self.module, 'codegen_release') == '1'
         self.catalog_skip = Params.get(self.module, 'catalog_skip') == '1'
+        self.devdrive_inputs = Params.get(self.module, 'devdrive_inputs').strip().rstrip(':\\').upper()
+        if self.devdrive_inputs and not re.fullmatch(r'[A-Z]', self.devdrive_inputs):
+            raise ValueError(f"{self.module}:devdrive_inputs must be a drive letter (e.g. E), got {self.devdrive_inputs!r}.")
+        if self.devdrive_inputs and (self.cpu_bench or self.oss_bench):
+            raise ValueError(f"{self.module}:devdrive_inputs applies to the Aspire build only; it cannot be combined with cpu_bench or oss_bench.")
         if (self.codegen_release or self.catalog_skip) and (self.cpu_bench or self.oss_bench):
             raise ValueError(f"{self.module}:codegen_release and catalog_skip apply to the Aspire build only; they cannot be combined with cpu_bench or oss_bench.")
         drive = Params.get(self.module, 'workload_drive').strip()
@@ -156,6 +162,8 @@ class NetAspire(core.app_scenario.Scenario):
             run_args += " -codegenRelease"
         if self.catalog_skip:
             run_args += " -catalogSkip"
+        if self.devdrive_inputs:
+            run_args += f" -devDriveInputs {self.devdrive_inputs}"
         if self.vbcs_patch != '0':
             run_args += " -vbcsPatch"
         if self.vbcs_patch == '2':
