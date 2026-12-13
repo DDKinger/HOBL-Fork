@@ -141,6 +141,14 @@ if (Test-Path $cscYieldStateFile) {
     }
 }
 
+# Safety net: cancel the ETW build trace of an interrupted net_aspire_run.ps1 -etwBuildTrace run.
+$etwBuildTraceStateFile = "$scriptDrive\hobl_bin\net_aspire_etw_build_trace.txt"
+if (Test-Path $etwBuildTraceStateFile) {
+    "-- Cancelling the ETW build trace left running by an interrupted run" | log
+    & wpr.exe -cancel 2>&1 | Out-Null
+    Remove-Item $etwBuildTraceStateFile -Force
+}
+
 $aspireDir = & "$PSScriptRoot\net_aspire_workload.ps1" -WorkloadDrive $WorkloadDrive -ErrorAction Stop
 if (Test-Path $aspireDir) {
     "-- Cleaning Aspire build artifacts" | log

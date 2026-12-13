@@ -99,10 +99,16 @@ dotnet build Aspire.slnx --no-restore
   `Dev Drive evidence: NetCoreTargetingPackRoot=...; NuGetPackageRoot=...` (the run fails if either is not on the Dev Drive).
   The copies stay on E: for later runs.
   `net_aspire:devdrive_cleanup=E` removes `E:\hobl_devdrive` at the start of a run (logs the free space before and after).
-- Diagnostics: `net_aspire:etw_rearm_sampling=1` (with `etl_trace`) runs `wpr -setprofint 10001` and `10000` every 2 s during each timed
-  build. On the N1X DUT, NVDisplay.Container (`_nvtopps.dll` -> `nvpcf.sys`) occasionally binds a thread to CPU 0..19 in turn,
-  after which the sampled profile interrupt stops for good on each core (CPU samples end mid-trace while other events
-  continue); re-setting the interval is meant to re-arm it. `providers\vbcs_cpu_fileio.wprp` is the matching profile.
+- Diagnostics: `net_aspire:etw_build_trace=vbcs_cpu_fileio.wprp` records an ETW trace of the last loop's timed build only
+  (WPR started just before `dotnet build` and stopped right after it, markers `build_start`/`build_end`), saved as
+  `hobl_data\net_aspire_build.etl` (`-filemode`, `-compress`, `-skipPdbGen`). The value is a profile file in `providers\`
+  (uploaded to the DUT) or a built-in WPR profile name. Use it instead of the `etl_trace` tool (it cannot be combined with
+  it): on the N1X DUT, NVDisplay.Container (`_nvtopps.dll` -> `nvpcf.sys`) binds a thread to CPU 0..19 in turn once,
+  30-60 s into a trace started at test begin, after which the sampled profile interrupt stops for good on every core (CPU
+  samples end mid-trace while other events continue), so the timed builds of such traces have no CPU samples. Check each
+  trace with DevHeavyOpt `vbcs-dive probe` and `sweeps <etl> 16 5`. `providers\vbcs_cpu_fileio.wprp` is the matching profile.
+- Diagnostics: `net_aspire:etw_rearm_sampling=1` runs `wpr -setprofint 10001` and `10000` every 2 s during each timed build,
+  meant to re-arm the sampled profile interrupt after such a sweep. Tested with `etl_trace`: it does not (no samples follow).
 - Diagnostics: `net_aspire:roslyn_log=1` sets `RoslynCommandLineLogFile` so the compiler-server client (Csc task) and the
   servers write timestamped per-request logs (`server.<pid>.log`) to `<drive>\hobl_bin\net_aspire_roslynlog`; they are copied to
   `hobl_data\roslynlog` after each build (the servers keep them open, which HOBL's upload cannot read). About 27 MB per build;

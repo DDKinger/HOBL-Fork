@@ -30,8 +30,11 @@ param(
     [switch]$roslynLog,
     # After the build, replay the file-system operations of its compilations from the Roslyn logs (needs -roslynLog).
     [switch]$srvopsBench,
-    # During the timed build, set the ETW sampled-profile interval again every 2 s (keeps CPU sampling alive on this DUT).
+    # During the timed build, set the ETW sampled-profile interval again every 2 s (meant to keep CPU sampling alive on
+    # this DUT; tested: it does not).
     [switch]$etwRearmSampling,
+    # Record an ETW trace of the timed build only (WPR profile file or built-in profile name) to hobl_data\net_aspire_build.etl.
+    [string]$etwBuildTrace = "",
     [switch]$codegenRelease,
     [switch]$catalogSkip,
     # Drive letter of a Dev Drive for the compilation inputs (targeting packs, NuGet cache). Empty = unchanged.
@@ -795,6 +798,11 @@ if ($srvopsBench -and -not $roslynLog) {
     " ERROR - -srvopsBench replays the build from its Roslyn compiler-server logs and needs -roslynLog" | log
     Exit 1
 }
+$etwBuildTraceStateFile = "$scriptDrive\hobl_bin\net_aspire_etw_build_trace.txt"
+if ($etwBuildTrace -like "*.wprp" -and -not (Test-Path $etwBuildTrace)) {
+    " ERROR - WPR profile not found: $etwBuildTrace" | log
+    Exit 1
+}
 
 $aspireDir = & "$PSScriptRoot\net_aspire_workload.ps1" -WorkloadDrive $WorkloadDrive -ErrorAction Stop
 
@@ -1173,6 +1181,24 @@ if ($etwRearmSampling) {
     $profIntRearm = @{ PowerShell = $profIntPs; Handle = $profIntPs.BeginInvoke(); State = $profIntState }
     "-- ETW sampling re-arm started (wpr -setprofint 10001, 10000 every 2 s); wpr -profint: $(((& wpr.exe -profint 2>&1) | Where-Object { "$_" -match '\d' } | Select-Object -Last 1))" | log
 }
+$etwBuildTraceFile = $null
+if ($etwBuildTrace) {
+    # Started here rather than by HOBL's etl_trace tool at test begin: on the N1X DUT a vendor display service binds a
+    # thread to every core in turn once, 30-60 s into such a trace, and the sampled-profile interrupt then stops for good
+    # on every core, so the timed builds got no CPU samples. net_aspire.py rejects rows that also use etl_trace, so a
+    # running WPR session here can only be left over from an interrupted run.
+    & wpr.exe -cancel 2>&1 | Out-Null
+    $wprOut = (& wpr.exe -start $etwBuildTrace -filemode 2>&1) -join ' '
+    $wprExit = $LASTEXITCODE
+    if ($wprExit -ne 0) {
+        " ERROR - wpr -start $etwBuildTrace -filemode failed with exit code ${wprExit}: $($wprOut.Trim())" | log
+        check(1)
+    }
+    Set-Content -Path $etwBuildTraceStateFile -Value $etwBuildTrace
+    $etwBuildTraceFile = "$scriptDrive\hobl_data\net_aspire_build.etl"
+    & wpr.exe -marker "build_start" 2>&1 | Out-Null
+    "-- ETW build trace started: wpr -start $etwBuildTrace -filemode" | log
+}
 "-- net_aspire build started" | log
 Write-RunPhaseMarker "phase.run_prep.end"
 Write-RunPhaseMarker "phase.run_build.start"
@@ -1189,6 +1215,21 @@ if ($profIntRearm) {
     $profIntRearm.PowerShell.Dispose()
     $s = $profIntRearm.State
     "-- ETW sampling re-arm stopped: $($s.Count) re-arm(s), $($s.Failed) failure(s)$(if ($s.LastError) { " (last: $($s.LastError))" }); wpr -profint: $(((& wpr.exe -profint 2>&1) | Where-Object { "$_" -match '\d' } | Select-Object -Last 1))" | log
+}
+if ($etwBuildTraceFile) {
+    & wpr.exe -marker "build_end" 2>&1 | Out-Null
+    $wprStopTime = [Diagnostics.Stopwatch]::StartNew()
+    $wprOut = (& wpr.exe -stop $etwBuildTraceFile -compress -skipPdbGen 2>&1) -join ' '
+    $wprExit = $LASTEXITCODE
+    $wprStopTime.Stop()
+    if ($wprExit -ne 0 -or -not (Test-Path $etwBuildTraceFile)) {
+        & wpr.exe -cancel 2>&1 | Out-Null
+        Remove-Item $etwBuildTraceStateFile -Force -ErrorAction SilentlyContinue
+        " ERROR - wpr -stop $etwBuildTraceFile failed with exit code ${wprExit}: $($wprOut.Trim())" | log
+        check(1)
+    }
+    Remove-Item $etwBuildTraceStateFile -Force -ErrorAction SilentlyContinue
+    "-- ETW build trace saved: $etwBuildTraceFile ($([math]::Round((Get-Item $etwBuildTraceFile).Length / 1GB, 2)) GB; wpr -stop took $([math]::Round($wprStopTime.Elapsed.TotalSeconds)) s)" | log
 }
 check($buildExitCode)
 if (-not $srvopsBench) {

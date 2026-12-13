@@ -34,7 +34,8 @@ class NetAspire(core.app_scenario.Scenario):
     Params.setDefault(module, 'devdrive_cleanup', '', desc="Housekeeping: drive letter whose <drive>:\\hobl_devdrive (the copies made by devdrive_inputs) is removed at the start of the run, to give a shared Dev Drive its space back. Cannot be combined with devdrive_inputs. Empty = keep.")
     Params.setDefault(module, 'catalog_skip', '0', desc="Experiment: do not run Aspire.ProjectTemplates' GenerateCatalogFiles (Windows-only PowerShell + makecat.exe step whose .cat is signed only by the official build), via net_aspire_resources\\catalog_skip.targets (empty redefinition, imported through CustomAfterDirectoryBuildTargets).", valOptions=['0', '1'])
     Params.setDefault(module, 'roslyn_log', '0', desc="Diagnostics: Roslyn compiler-server client/server logs (RoslynCommandLineLogFile) for every compile, written outside hobl_data while the servers hold them open and copied to hobl_data\\roslynlog after each build (about 27 MB per build). Adds a little overhead; not for timing rows.", valOptions=['0', '1'])
-    Params.setDefault(module, 'etw_rearm_sampling', '0', desc="Diagnostics for etl_trace rows: during each timed build, run wpr -setprofint 10001 and 10000 every 2 s. On the N1X DUT a vendor display service occasionally binds a thread to every core in turn, after which ETW CPU sampling stops for good on each core; re-setting the interval is meant to re-arm it. Logs the number of re-arms and the profile interval.", valOptions=['0', '1'])
+    Params.setDefault(module, 'etw_rearm_sampling', '0', desc="Diagnostics for etl_trace rows: during each timed build, run wpr -setprofint 10001 and 10000 every 2 s. On the N1X DUT a vendor display service occasionally binds a thread to every core in turn, after which ETW CPU sampling stops for good on each core; re-setting the interval was meant to re-arm it, but it does not (tested: no samples follow). Use etw_build_trace instead. Logs the number of re-arms and the profile interval.", valOptions=['0', '1'])
+    Params.setDefault(module, 'etw_build_trace', '', desc="Diagnostics: record an ETW trace of the last loop's timed build only, from just before dotnet build to just after it, saved as hobl_data\\net_aspire_build.etl (wpr -filemode, -compress, -skipPdbGen; markers build_start and build_end). Value: a WPR profile file in providers\\ (e.g. vbcs_cpu_fileio.wprp, uploaded to the DUT) or a built-in WPR profile name (e.g. GeneralProfile). Use it instead of the etl_trace tool, whose trace starts at test begin: on the N1X DUT a vendor display service binds a thread to every core in turn once, 30-60 s into such a trace, after which CPU sampling stops for good on every core, so the timed builds get no CPU samples. Cannot be combined with the etl_trace tool (one WPR session at a time).")
     Params.setDefault(module, 'srvops_bench', '0', desc="Diagnostics (requires roslyn_log=1): after the last loop's timed build, replay the file-system operations of that build's compilations as the warm compiler server does them, with the same .NET calls in the same order (net_aspire_resources\\srvops_bench, same IL as on macOS), with 1, 4 and 8 workers and also with one attribute query per reference instead of two. Results in hobl_data\\srvops, headline numbers (srvops_*) in the results CSV. Adds a few minutes after the last build.", valOptions=['0', '1'])
     Params.setDefault(module, 'cpu_bench', '0', desc="Experiment: run the CPU benchmark (net_aspire_resources\\cpu_bench, same IL as on macOS) in each loop instead of clean/restore/build.", valOptions=['0', '1'])
     Params.setDefault(module, 'vbcs_shards', '0', desc="Experiment: spread compilations over N compiler servers (VBCSCompiler processes) instead of one, by setting SharedCompilationId from a hash of the project name (net_aspire_resources\\vbcs_shards.targets). 0 or 1 = one shared server (default).")
@@ -113,6 +114,14 @@ class NetAspire(core.app_scenario.Scenario):
             raise ValueError(f"{self.module}:devdrive_cleanup removes what devdrive_inputs uses; do not combine them.")
         if (self.codegen_release or self.catalog_skip) and (self.cpu_bench or self.oss_bench):
             raise ValueError(f"{self.module}:codegen_release and catalog_skip apply to the Aspire build only; they cannot be combined with cpu_bench or oss_bench.")
+        self.etw_build_trace = Params.get(self.module, 'etw_build_trace').strip()
+        if self.etw_build_trace:
+            if not re.fullmatch(r'[A-Za-z0-9_.-]+', self.etw_build_trace):
+                raise ValueError(f"{self.module}:etw_build_trace must be a WPR profile file name from providers\\ or a built-in WPR profile name, got {self.etw_build_trace!r}.")
+            if 'etl_trace' in re.split(r'[\s,]+', Params.get('global', 'tools') or ''):
+                raise ValueError(f"{self.module}:etw_build_trace runs its own WPR session; it cannot be combined with the etl_trace tool.")
+            if self.cpu_bench or self.oss_bench:
+                raise ValueError(f"{self.module}:etw_build_trace applies to the Aspire build only; it cannot be combined with cpu_bench or oss_bench.")
         drive = Params.get(self.module, 'workload_drive').strip()
         if drive:
             match = re.fullmatch(r'([A-Za-z]):?\\?', drive)
@@ -130,6 +139,10 @@ class NetAspire(core.app_scenario.Scenario):
         # prep is skipped (e.g. switching between branches that use different prep_versions).
         logging.info(f"Uploading test files to {self.target}")
         self._upload(f"scenarios\\windows\\{self.module}\\{self.resources}", self.dut_exec_path)
+        self.etw_build_trace_arg = self.etw_build_trace
+        if self.etw_build_trace.lower().endswith('.wprp'):
+            self._upload(self.resolve("providers\\" + self.etw_build_trace), self.dut_exec_path)
+            self.etw_build_trace_arg = f"{self.dut_exec_path}\\{self.etw_build_trace}"
 
         # Test if already set up
         if self.checkPrepStatus([self.module + prep_suffix]):
@@ -204,8 +217,11 @@ class NetAspire(core.app_scenario.Scenario):
             logging.info(f"Running loop {i + 1}")
             # Restart MSBuild nodes and compiler servers before the first (warm-up) loop so they run with this study's settings.
             first_loop_args = " -shutdownBuildServers" if i == 0 else ""
+            last_loop = i == int(self.loops) - 1
             # After the last (warm) build, replay the file-system operations of its compilations.
-            last_loop_args = " -srvopsBench" if self.srvops_bench and i == int(self.loops) - 1 else ""
+            last_loop_args = " -srvopsBench" if self.srvops_bench and last_loop else ""
+            if self.etw_build_trace and last_loop:
+                last_loop_args += f" -etwBuildTrace {self.etw_build_trace_arg}"
             self._call(["pwsh", f"{self.target}\\{self.module}_run.ps1 -startTime {start_time}{run_args}{first_loop_args}{last_loop_args}"])
 
 
