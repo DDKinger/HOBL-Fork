@@ -28,7 +28,7 @@ class NetAspire(core.app_scenario.Scenario):
     Params.setDefault(module, 'skip_playwright_browser_install', '0', desc="Skip Playwright browser installation during the timed build, matching microsoft/aspire#22815 (0 = install, the Aspire v17.0.0 local Windows default).", valOptions=['0', '1'])
     Params.setDefault(module, 'max_cpu_count', '0', desc="Experiment: limit MSBuild worker nodes for the timed build (-maxcpucount:N). 0 = MSBuild default (one node per logical CPU).")
     Params.setDefault(module, 'build_env', '', desc="Experiment: comma-separated NAME=VALUE environment variables for clean/restore/build, e.g. DOTNET_ThreadPool_UnfairSemaphoreSpinLimit=0. Build servers are restarted before the first loop so they pick the values up.")
-    Params.setDefault(module, 'vbcs_patch', '0', desc="Experiment: swap in a patched SDK 11.0.100 compiler server (net_aspire_resources\\vbcs_patch) whose BuildRequest.ReadAsync reads the whole request before parsing: 1 = into new byte[length] (VBCSCompiler.dll), 2 = into a buffer rented from ArrayPool<byte>.Shared (VBCSCompiler.pooled.dll), 3 = control: the same sources and build without the fix (VBCSCompiler.rebuilt.dll; separates the fix from the rebuild, which is IL-only while the SDK's original is ReadyToRun). The SDK's original file is restored by the next run without this option and by teardown.", valOptions=['0', '1', '2', '3'])
+    Params.setDefault(module, 'vbcs_patch', '0', desc="Experiment: swap in a patched SDK 11.0.100 compiler server (net_aspire_resources\\vbcs_patch) whose BuildRequest.ReadAsync reads the whole request before parsing: 1 = into new byte[length] (VBCSCompiler.dll), 2 = into a buffer rented from ArrayPool<byte>.Shared (VBCSCompiler.pooled.dll), 3 = control: the same sources and build without the fix (VBCSCompiler.rebuilt.dll; separates the fix from the rebuild, which is IL-only while the SDK's original is ReadyToRun), 4 = 2 plus fewer file-system calls per compilation (VBCSCompiler.fsopt.dll: one attribute query per reference, reference timestamps under packs and the NuGet cache cached across compilations, which build_env=RoslynServerReferenceTimestampCache=0 disables, and analyzer MVIDs cached), 5 = 2 plus only the single attribute query per reference (VBCSCompiler.fsopta.dll). The SDK's original file is restored by the next run without this option and by teardown.", valOptions=['0', '1', '2', '3', '4', '5'])
     Params.setDefault(module, 'codegen_release', '0', desc="Experiment: compile the repo's build-time code generators (ConfigurationSchemaGenerator, Aspire.Hosting.Native.CodeGeneration and the projects they load) optimized and without DEBUG as in a Release build, keeping their Debug output paths (net_aspire_resources\\codegen_release.targets via CustomAfterDirectoryBuildTargets). The Debug build runs them with dotnet exec about 74 times per build.", valOptions=['0', '1'])
     Params.setDefault(module, 'devdrive_inputs', '', desc="Experiment: drive letter of a Dev Drive (e.g. E) for the compilation inputs: the targeting packs (dotnet\\packs, the reference assemblies of every compilation) are mirrored to <drive>:\\hobl_devdrive\\packs and used through NetCoreTargetingPackRoot, and NUGET_PACKAGES points to <drive>:\\hobl_devdrive\\nuget\\packages (filled by the untimed restore). The SDK and the sources stay where they are. The copies are kept for later runs. Empty = unchanged.")
     Params.setDefault(module, 'catalog_skip', '0', desc="Experiment: do not run Aspire.ProjectTemplates' GenerateCatalogFiles (Windows-only PowerShell + makecat.exe step whose .cat is signed only by the official build), via net_aspire_resources\\catalog_skip.targets (empty redefinition, imported through CustomAfterDirectoryBuildTargets).", valOptions=['0', '1'])
@@ -38,7 +38,7 @@ class NetAspire(core.app_scenario.Scenario):
     Params.setDefault(module, 'vbcs_shards', '0', desc="Experiment: spread compilations over N compiler servers (VBCSCompiler processes) instead of one, by setting SharedCompilationId from a hash of the project name (net_aspire_resources\\vbcs_shards.targets). 0 or 1 = one shared server (default).")
     Params.setDefault(module, 'oss_bench', '', desc="Experiment: instead of Aspire, A/B-build these open-source repositories (comma-separated names from net_aspire_resources\\oss_bench\\repos.json, e.g. orleans,jellyfin) with the original and the patched (vbcs_patch\\VBCSCompiler.pooled.dll) compiler server, swapped in a private copy of the active .NET SDK in blocks orig,patched,patched,orig. The system install is not modified. Runs once per row (loops is ignored).")
     Params.setDefault(module, 'oss_bench_per_block', '2', desc="Measured builds per block for oss_bench (each block starts with a fresh compiler server and one warm-up build).")
-    Params.setDefault(module, 'oss_bench_variants', 'orig:pooled', desc="Compiler servers compared by oss_bench as A:B, from orig (the SDK's own), buffered, pooled, rebuilt (vbcs_patch variants; rebuilt = unpatched control). B cannot be orig.")
+    Params.setDefault(module, 'oss_bench_variants', 'orig:pooled', desc="Compiler servers compared by oss_bench as A:B, from orig (the SDK's own), buffered, pooled, rebuilt, fsopt, fsopta (vbcs_patch variants; rebuilt = unpatched control). B cannot be orig.")
     Params.setDefault(module, 'power_policy', '', desc="Experiment: processor power policy for the timed build, restored afterwards. perf = EPP 0, min processor state 100%, no core parking; pcore = perf + schedule threads on performance cores only.", valOptions=['', 'perf', 'pcore'])
     Params.setDefault(module, 'vbcs_priority', '', desc="Experiment: priority class of the compiler server (VBCSCompiler.exe) during the timed build, set by a watcher in the run script within about 50 ms of the process appearing. belownormal = lower it, so that MSBuild's scheduling and IPC threads do not queue behind compiler threads; abovenormal = raise it, so that compilations (often on the critical path) are not preempted by other build work. Empty = unchanged (processes left changed by an earlier run are reset to Normal).", valOptions=['', 'belownormal', 'abovenormal'])
     Params.setDefault(module, 'msbuild_priority', '', desc="Experiment: priority class of the MSBuild processes during the timed build, set like vbcs_priority: the MSBuild server (MSBuild.exe /nodemode:8, which runs the scheduler and the in-proc node in SDK 11), the worker nodes (MSBuild.exe /nodemode:1) and the dotnet build process. abovenormal = raise them. Note: MSBuild reuses only Normal or BelowNormal worker nodes, so raised nodes exit after each build and every loop starts new ones (vbcs_priority=belownormal gives MSBuild the same lead over the compiler and keeps node reuse). Empty = unchanged (processes left changed by an earlier run are reset to Normal).", valOptions=['', 'abovenormal'])
@@ -61,8 +61,8 @@ class NetAspire(core.app_scenario.Scenario):
         if self.build_env and not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*=[^,\s"]*(,[A-Za-z_][A-Za-z0-9_]*=[^,\s"]*)*', self.build_env):
             raise ValueError(f"{self.module}:build_env must be comma-separated NAME=VALUE pairs without spaces, got {self.build_env!r}.")
         self.vbcs_patch = Params.get(self.module, 'vbcs_patch').strip()
-        if self.vbcs_patch not in ('0', '1', '2', '3'):
-            raise ValueError(f"{self.module}:vbcs_patch must be 0, 1, 2 or 3, got {self.vbcs_patch!r}.")
+        if self.vbcs_patch not in ('0', '1', '2', '3', '4', '5'):
+            raise ValueError(f"{self.module}:vbcs_patch must be 0, 1, 2, 3, 4 or 5, got {self.vbcs_patch!r}.")
         self.cpu_bench = Params.get(self.module, 'cpu_bench') == '1'
         self.vbcs_shards = int(Params.get(self.module, 'vbcs_shards'))
         if not 0 <= self.vbcs_shards <= 64:
@@ -74,9 +74,9 @@ class NetAspire(core.app_scenario.Scenario):
         if not 1 <= self.oss_bench_per_block <= 20:
             raise ValueError(f"{self.module}:oss_bench_per_block must be between 1 and 20, got {self.oss_bench_per_block}.")
         self.oss_bench_variants = Params.get(self.module, 'oss_bench_variants').strip()
-        m = re.fullmatch(r'(orig|buffered|pooled|rebuilt):(buffered|pooled|rebuilt)', self.oss_bench_variants)
+        m = re.fullmatch(r'(orig|buffered|pooled|rebuilt|fsopt|fsopta):(buffered|pooled|rebuilt|fsopt|fsopta)', self.oss_bench_variants)
         if not m or m[1] == m[2]:
-            raise ValueError(f"{self.module}:oss_bench_variants must be A:B with A in orig|buffered|pooled|rebuilt, B in buffered|pooled|rebuilt and A != B, got {self.oss_bench_variants!r}.")
+            raise ValueError(f"{self.module}:oss_bench_variants must be A:B with A in orig|buffered|pooled|rebuilt|fsopt|fsopta, B in buffered|pooled|rebuilt|fsopt|fsopta and A != B, got {self.oss_bench_variants!r}.")
         self.power_policy = Params.get(self.module, 'power_policy').strip().lower()
         if self.power_policy not in ('', 'perf', 'pcore'):
             raise ValueError(f"{self.module}:power_policy must be empty, 'perf' or 'pcore', got {self.power_policy!r}.")
@@ -176,6 +176,10 @@ class NetAspire(core.app_scenario.Scenario):
             run_args += " -vbcsPatchVariant pooled"
         if self.vbcs_patch == '3':
             run_args += " -vbcsPatchVariant rebuilt"
+        if self.vbcs_patch == '4':
+            run_args += " -vbcsPatchVariant fsopt"
+        if self.vbcs_patch == '5':
+            run_args += " -vbcsPatchVariant fsopta"
         if self.cpu_bench:
             run_args += " -cpuBench"
         if self.vbcs_shards > 1:

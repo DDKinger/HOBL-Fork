@@ -16,7 +16,7 @@ param(
     [string]$powerPolicy = "",
     [switch]$shutdownBuildServers,
     [switch]$vbcsPatch,
-    [ValidateSet("buffered", "pooled", "rebuilt")]
+    [ValidateSet("buffered", "pooled", "rebuilt", "fsopt", "fsopta")]
     [string]$vbcsPatchVariant = "buffered",
     # Priority classes set during the timed build: VBCSCompiler (compiler server), MSBuild (MSBuild server, worker nodes
     # and the dotnet build process). Empty = unchanged.
@@ -39,7 +39,7 @@ param(
     [string]$ossBench = "",
     [int]$ossBenchPerBlock = 2,
     # <A>:<B> compiler servers for -ossBench: orig (the SDK's own) or a vbcs_patch variant (buffered, pooled, rebuilt).
-    [ValidatePattern('^(orig|buffered|pooled|rebuilt):(orig|buffered|pooled|rebuilt)$')]
+    [ValidatePattern('^(orig|buffered|pooled|rebuilt|fsopt|fsopta):(orig|buffered|pooled|rebuilt|fsopt|fsopta)$')]
     [string]$ossBenchVariants = "orig:pooled"
 )
 
@@ -302,7 +302,10 @@ $vbcsStateFile = "$scriptDrive\hobl_bin\net_aspire_vbcs_patch.txt"
 $vbcsBackupFile = "$scriptDrive\hobl_bin\net_aspire_vbcs_original.dll"
 # buffered = the request is read into new byte[length]; pooled = the same with a buffer rented from ArrayPool<byte>.Shared;
 # rebuilt = control: the same sources and build without the fix (IL-only like the others; the SDK's original is ReadyToRun).
-$vbcsPatchFiles = @{ buffered = 'VBCSCompiler.dll'; pooled = 'VBCSCompiler.pooled.dll'; rebuilt = 'VBCSCompiler.rebuilt.dll' }
+# fsopt = pooled plus fewer file-system calls per compilation: one attribute query per reference, reference timestamps under
+# packs and the NuGet cache cached across compilations (RoslynServerReferenceTimestampCache=0 disables it), analyzer MVIDs
+# cached by path + timestamp + length; fsopta = pooled plus only the single attribute query per reference.
+$vbcsPatchFiles = @{ buffered = 'VBCSCompiler.dll'; pooled = 'VBCSCompiler.pooled.dll'; rebuilt = 'VBCSCompiler.rebuilt.dll'; fsopt = 'VBCSCompiler.fsopt.dll'; fsopta = 'VBCSCompiler.fsopta.dll' }
 $vbcsPatchFile = "$PSScriptRoot\vbcs_patch\$($vbcsPatchFiles[$vbcsPatchVariant])"
 $vbcsPatchRoslynVersion = "5.12.0-1.26529.118+297acf930fb0f5c07fd4e51d78e521b4ad2e5d1f"
 

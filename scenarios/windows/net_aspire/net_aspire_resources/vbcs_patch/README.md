@@ -41,3 +41,19 @@ patched files are IL only and built locally, so comparing original vs patched me
 rebuilt vs patched measures the fix alone, original vs rebuilt the rebuild alone.
 
 SHA256: `A4506E4CEB9C2D757309CEA94E8F6B3BFA7F25E16D854EEA9BB82C819FECD644`
+## fsopt variants (net_aspire:vbcs_patch=4 and 5)
+
+The pooled request-read fix plus fewer file-system calls per compilation, from the same SDK 11.0.100 sources
+(prototype, local Roslyn branch; ETW showed ~16 ms of kernel file-system CPU per compilation on Windows, mostly two
+attribute queries per reference):
+
+- `VBCSCompiler.fsopt.dll` (`vbcs_patch=4`), SHA256 `D01E57E92800A33214DFF8F22F3B53677305141EB504491428667D7E47B6DCE1`:
+  - one attribute query per reference (`FileInfo`) for the existence check and the metadata-cache key instead of two;
+  - reference timestamps under the SDK's `packs` and the NuGet global packages folder cached across compilations,
+    revalidated by one timestamp query per directory and compilation (disable with
+    `net_aspire:build_env=RoslynServerReferenceTimestampCache=0`, read by the server at startup);
+  - analyzer MVIDs for the consistency check cached by path, timestamp and length.
+- `VBCSCompiler.fsopta.dll` (`vbcs_patch=5`), SHA256 `555759FE547AE8904DD9068E8FA8EC0E5572A61F3E2B255F4587C17DEA6BB80D`:
+  only the single attribute query per reference.
+
+Changes inside Microsoft.CodeAnalysis.dll (analyzer type maps read twice per analyzer) cannot be swapped in here.
