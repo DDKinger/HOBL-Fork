@@ -53,6 +53,13 @@
       </CaptureStateOnSave>
     </EventProvider>
 
+    <!-- Microsoft-Windows-Kernel-EventTracing: lost-event and buffer statistics per logger (as in GeneralProfile) -->
+    <EventProvider Id="EventProvider_KernelEventTracing" Name="Microsoft-Windows-Kernel-EventTracing" Level="15">
+      <Keywords>
+        <Keyword Value="0x40"/>
+      </Keywords>
+    </EventProvider>
+
     <Profile Id="VbcsCpuFileIo.Verbose.File" Name="VbcsCpuFileIo" Description="CPU, scheduling and file I/O of .NET builds" DetailLevel="Verbose" LoggingMode="File">
       <Collectors>
         <SystemCollectorId Value="SystemCollector_VbcsCpuFileIo">
@@ -62,6 +69,7 @@
           <EventProviders>
             <EventProviderId Value="EventProvider_DotNETRuntime"/>
             <EventProviderId Value="EventProvider_DotNETRuntimeRundown"/>
+            <EventProviderId Value="EventProvider_KernelEventTracing"/>
           </EventProviders>
         </EventCollectorId>
       </Collectors>

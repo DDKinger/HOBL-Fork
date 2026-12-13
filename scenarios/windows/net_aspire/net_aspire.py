@@ -34,6 +34,7 @@ class NetAspire(core.app_scenario.Scenario):
     Params.setDefault(module, 'devdrive_cleanup', '', desc="Housekeeping: drive letter whose <drive>:\\hobl_devdrive (the copies made by devdrive_inputs) is removed at the start of the run, to give a shared Dev Drive its space back. Cannot be combined with devdrive_inputs. Empty = keep.")
     Params.setDefault(module, 'catalog_skip', '0', desc="Experiment: do not run Aspire.ProjectTemplates' GenerateCatalogFiles (Windows-only PowerShell + makecat.exe step whose .cat is signed only by the official build), via net_aspire_resources\\catalog_skip.targets (empty redefinition, imported through CustomAfterDirectoryBuildTargets).", valOptions=['0', '1'])
     Params.setDefault(module, 'roslyn_log', '0', desc="Diagnostics: Roslyn compiler-server client/server logs (RoslynCommandLineLogFile) for every compile, written outside hobl_data while the servers hold them open and copied to hobl_data\\roslynlog after each build (about 27 MB per build). Adds a little overhead; not for timing rows.", valOptions=['0', '1'])
+    Params.setDefault(module, 'etw_rearm_sampling', '0', desc="Diagnostics for etl_trace rows: during each timed build, run wpr -setprofint 10001 and 10000 every 2 s. On the N1X DUT a vendor display service occasionally binds a thread to every core in turn, after which ETW CPU sampling stops for good on each core; re-setting the interval is meant to re-arm it. Logs the number of re-arms and the profile interval.", valOptions=['0', '1'])
     Params.setDefault(module, 'srvops_bench', '0', desc="Diagnostics (requires roslyn_log=1): after the last loop's timed build, replay the file-system operations of that build's compilations as the warm compiler server does them, with the same .NET calls in the same order (net_aspire_resources\\srvops_bench, same IL as on macOS), with 1, 4 and 8 workers and also with one attribute query per reference instead of two. Results in hobl_data\\srvops, headline numbers (srvops_*) in the results CSV. Adds a few minutes after the last build.", valOptions=['0', '1'])
     Params.setDefault(module, 'cpu_bench', '0', desc="Experiment: run the CPU benchmark (net_aspire_resources\\cpu_bench, same IL as on macOS) in each loop instead of clean/restore/build.", valOptions=['0', '1'])
     Params.setDefault(module, 'vbcs_shards', '0', desc="Experiment: spread compilations over N compiler servers (VBCSCompiler processes) instead of one, by setting SharedCompilationId from a hash of the project name (net_aspire_resources\\vbcs_shards.targets). 0 or 1 = one shared server (default).")
@@ -178,6 +179,8 @@ class NetAspire(core.app_scenario.Scenario):
             run_args += f" -devDriveInputs {self.devdrive_inputs}"
         if self.devdrive_cleanup:
             run_args += f" -devDriveCleanup {self.devdrive_cleanup}"
+        if Params.get(self.module, 'etw_rearm_sampling') == '1':
+            run_args += " -etwRearmSampling"
         if self.vbcs_patch != '0':
             run_args += " -vbcsPatch"
         if self.vbcs_patch == '2':

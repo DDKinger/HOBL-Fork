@@ -30,6 +30,8 @@ param(
     [switch]$roslynLog,
     # After the build, replay the file-system operations of its compilations from the Roslyn logs (needs -roslynLog).
     [switch]$srvopsBench,
+    # During the timed build, set the ETW sampled-profile interval again every 2 s (keeps CPU sampling alive on this DUT).
+    [switch]$etwRearmSampling,
     [switch]$codegenRelease,
     [switch]$catalogSkip,
     # Drive letter of a Dev Drive for the compilation inputs (targeting packs, NuGet cache). Empty = unchanged.
@@ -1150,6 +1152,27 @@ if ($vbcsPriority -or $msbuildPriority) {
     }
     $priorityWatcher = startPriorityWatcher -rules $priorityRules -pathPrefix $dotnetRoot
 }
+$profIntRearm = $null
+if ($etwRearmSampling) {
+    # On this DUT a vendor display service occasionally binds a thread to every core in turn, after which the sampled
+    # profile interrupt stops for good on each core it visited (ETW CPU samples end mid-trace). Setting the profile
+    # interval again every 2 s re-programs the sampling source, so at most a few seconds of samples are lost.
+    $profIntState = [hashtable]::Synchronized(@{ Stop = $false; Count = 0; Failed = 0; LastError = '' })
+    $profIntPs = [powershell]::Create()
+    [void]$profIntPs.AddScript({
+        param($state)
+        while (-not $state.Stop) {
+            foreach ($interval in 10001, 10000) {
+                $out = (& wpr.exe -setprofint $interval 2>&1) -join ' '
+                if ($LASTEXITCODE -ne 0) { $state.Failed++; $state.LastError = $out.Trim() }
+            }
+            $state.Count++
+            Start-Sleep -Milliseconds 2000
+        }
+    }).AddArgument($profIntState)
+    $profIntRearm = @{ PowerShell = $profIntPs; Handle = $profIntPs.BeginInvoke(); State = $profIntState }
+    "-- ETW sampling re-arm started (wpr -setprofint 10001, 10000 every 2 s); wpr -profint: $(((& wpr.exe -profint 2>&1) | Where-Object { "$_" -match '\d' } | Select-Object -Last 1))" | log
+}
 "-- net_aspire build started" | log
 Write-RunPhaseMarker "phase.run_prep.end"
 Write-RunPhaseMarker "phase.run_build.start"
@@ -1160,6 +1183,13 @@ $buildDuration = Measure-Command {
 }
 $buildExitCode = $lastexitcode
 if ($priorityWatcher) { stopPriorityWatcher -watcher $priorityWatcher }
+if ($profIntRearm) {
+    $profIntRearm.State.Stop = $true
+    [void]$profIntRearm.PowerShell.EndInvoke($profIntRearm.Handle)
+    $profIntRearm.PowerShell.Dispose()
+    $s = $profIntRearm.State
+    "-- ETW sampling re-arm stopped: $($s.Count) re-arm(s), $($s.Failed) failure(s)$(if ($s.LastError) { " (last: $($s.LastError))" }); wpr -profint: $(((& wpr.exe -profint 2>&1) | Where-Object { "$_" -match '\d' } | Select-Object -Last 1))" | log
+}
 check($buildExitCode)
 if (-not $srvopsBench) {
     # With -srvopsBench they stay until the replay at the end, which runs under the build's conditions.
