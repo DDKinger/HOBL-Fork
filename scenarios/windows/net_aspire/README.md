@@ -102,6 +102,19 @@ dotnet build Aspire.slnx --no-restore
   servers write timestamped per-request logs (`server.<pid>.log`) to `<drive>\hobl_bin\net_aspire_roslynlog`; they are copied to
   `hobl_data\roslynlog` after each build (the servers keep them open, which HOBL's upload cannot read). About 27 MB per build;
   parse with DevHeavyOpt `tools/analysis/roslyn/server-log/parse_server_log.py`. Not for timing rows.
+- Diagnostics: `net_aspire:srvops_bench=1` (requires `roslyn_log=1`; `mac_net_aspire:srvops_bench=1` on macOS, which also
+  turns on the logs there) replays, after the last loop's timed build, the file-system operations that the warm compiler
+  server does for each compilation of that build: `net_aspire_resources\srvops_bench\srvops-bench.dll replay` (same IL on
+  both platforms, run by the SDK's .NET runtime) reads the build's requests from the Roslyn logs and repeats, with the
+  server's .NET calls in its order, `File.Exists` and the metadata-cache timestamp per reference, the analyzer consistency
+  check (MVID read) and the two analyzer type-map reads per analyzer, the analyzer config, source and key reads, a metadata
+  read wherever the server's 500-entry metadata cache would miss (simulated per server from the logs), and the output
+  writes (real sizes, to a temporary directory next to the outputs, deleted). It runs with 1, 4 and 8 workers, 3 passes,
+  and also with one attribute query per reference instead of two, while the build's Defender exclusions and power policy
+  are still in place. Results: `hobl_data\srvops` (`summary.md`, `srvops-replay.json`, `ops.csv`, `requests.csv`) and
+  `srvops_*` keys in the results CSV; evidence `-- srvops_bench: replayed the build's compilations` and a `SRVOPS` line in
+  the run log. Adds a few minutes after the last build; use `loops` >= 2 so that the replayed build is warm. Source:
+  DevHeavyOpt `tools/analysis/roslyn/server-log/srvops-bench`.
 - `net_aspire:skip_playwright_browser_install=1` adds `-p:InstallBrowsersForPlaywright=false` to
   the timed build, matching microsoft/aspire#22815. The default `0` keeps the Aspire v17.0.0
   local Windows behavior, which runs the Playwright browser installer after build. No re-prep needed.

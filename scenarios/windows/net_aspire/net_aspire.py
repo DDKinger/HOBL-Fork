@@ -33,6 +33,7 @@ class NetAspire(core.app_scenario.Scenario):
     Params.setDefault(module, 'devdrive_inputs', '', desc="Experiment: drive letter of a Dev Drive (e.g. E) for the compilation inputs: the targeting packs (dotnet\\packs, the reference assemblies of every compilation) are mirrored to <drive>:\\hobl_devdrive\\packs and used through NetCoreTargetingPackRoot, and NUGET_PACKAGES points to <drive>:\\hobl_devdrive\\nuget\\packages (filled by the untimed restore). The SDK and the sources stay where they are. The copies are kept for later runs. Empty = unchanged.")
     Params.setDefault(module, 'catalog_skip', '0', desc="Experiment: do not run Aspire.ProjectTemplates' GenerateCatalogFiles (Windows-only PowerShell + makecat.exe step whose .cat is signed only by the official build), via net_aspire_resources\\catalog_skip.targets (empty redefinition, imported through CustomAfterDirectoryBuildTargets).", valOptions=['0', '1'])
     Params.setDefault(module, 'roslyn_log', '0', desc="Diagnostics: Roslyn compiler-server client/server logs (RoslynCommandLineLogFile) for every compile, written outside hobl_data while the servers hold them open and copied to hobl_data\\roslynlog after each build (about 27 MB per build). Adds a little overhead; not for timing rows.", valOptions=['0', '1'])
+    Params.setDefault(module, 'srvops_bench', '0', desc="Diagnostics (requires roslyn_log=1): after the last loop's timed build, replay the file-system operations of that build's compilations as the warm compiler server does them, with the same .NET calls in the same order (net_aspire_resources\\srvops_bench, same IL as on macOS), with 1, 4 and 8 workers and also with one attribute query per reference instead of two. Results in hobl_data\\srvops, headline numbers (srvops_*) in the results CSV. Adds a few minutes after the last build.", valOptions=['0', '1'])
     Params.setDefault(module, 'cpu_bench', '0', desc="Experiment: run the CPU benchmark (net_aspire_resources\\cpu_bench, same IL as on macOS) in each loop instead of clean/restore/build.", valOptions=['0', '1'])
     Params.setDefault(module, 'vbcs_shards', '0', desc="Experiment: spread compilations over N compiler servers (VBCSCompiler processes) instead of one, by setting SharedCompilationId from a hash of the project name (net_aspire_resources\\vbcs_shards.targets). 0 or 1 = one shared server (default).")
     Params.setDefault(module, 'oss_bench', '', desc="Experiment: instead of Aspire, A/B-build these open-source repositories (comma-separated names from net_aspire_resources\\oss_bench\\repos.json, e.g. orleans,jellyfin) with the original and the patched (vbcs_patch\\VBCSCompiler.pooled.dll) compiler server, swapped in a private copy of the active .NET SDK in blocks orig,patched,patched,orig. The system install is not modified. Runs once per row (loops is ignored).")
@@ -91,6 +92,11 @@ class NetAspire(core.app_scenario.Scenario):
         if (self.vbcs_priority or self.msbuild_priority or self.csc_yield != '0') and (self.cpu_bench or self.oss_bench):
             raise ValueError(f"{self.module}:vbcs_priority, msbuild_priority and csc_yield apply to the Aspire build only; they cannot be combined with cpu_bench or oss_bench.")
         self.roslyn_log = Params.get(self.module, 'roslyn_log') == '1'
+        self.srvops_bench = Params.get(self.module, 'srvops_bench') == '1'
+        if self.srvops_bench and not self.roslyn_log:
+            raise ValueError(f"{self.module}:srvops_bench replays the last build from this run's Roslyn compiler-server logs; it requires {self.module}:roslyn_log=1.")
+        if self.srvops_bench and (self.cpu_bench or self.oss_bench):
+            raise ValueError(f"{self.module}:srvops_bench applies to the Aspire build only; it cannot be combined with cpu_bench or oss_bench.")
         self.codegen_release = Params.get(self.module, 'codegen_release') == '1'
         self.catalog_skip = Params.get(self.module, 'catalog_skip') == '1'
         self.devdrive_inputs = Params.get(self.module, 'devdrive_inputs').strip().rstrip(':\\').upper()
@@ -183,7 +189,9 @@ class NetAspire(core.app_scenario.Scenario):
             logging.info(f"Running loop {i + 1}")
             # Restart MSBuild nodes and compiler servers before the first (warm-up) loop so they run with this study's settings.
             first_loop_args = " -shutdownBuildServers" if i == 0 else ""
-            self._call(["pwsh", f"{self.target}\\{self.module}_run.ps1 -startTime {start_time}{run_args}{first_loop_args}"])
+            # After the last (warm) build, replay the file-system operations of its compilations.
+            last_loop_args = " -srvopsBench" if self.srvops_bench and i == int(self.loops) - 1 else ""
+            self._call(["pwsh", f"{self.target}\\{self.module}_run.ps1 -startTime {start_time}{run_args}{first_loop_args}{last_loop_args}"])
 
 
     def tearDown(self):

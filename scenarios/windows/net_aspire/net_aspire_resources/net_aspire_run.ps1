@@ -28,6 +28,8 @@ param(
     [ValidateSet("", "attribute", "task")]
     [string]$cscYield = "",
     [switch]$roslynLog,
+    # After the build, replay the file-system operations of its compilations from the Roslyn logs (needs -roslynLog).
+    [switch]$srvopsBench,
     [switch]$codegenRelease,
     [switch]$catalogSkip,
     # Drive letter of a Dev Drive for the compilation inputs (targeting packs, NuGet cache). Empty = unchanged.
@@ -781,6 +783,10 @@ Write-RunPhaseMarker "phase.run_prep.start"
 # Remove exclusions and power settings left by an interrupted earlier run (no-op when none were recorded).
 removeDefenderExclusions
 restorePowerSettings
+if ($srvopsBench -and -not $roslynLog) {
+    " ERROR - -srvopsBench replays the build from its Roslyn compiler-server logs and needs -roslynLog" | log
+    Exit 1
+}
 
 $aspireDir = & "$PSScriptRoot\net_aspire_workload.ps1" -WorkloadDrive $WorkloadDrive -ErrorAction Stop
 
@@ -1133,6 +1139,7 @@ if ($vbcsPriority -or $msbuildPriority) {
 "-- net_aspire build started" | log
 Write-RunPhaseMarker "phase.run_prep.end"
 Write-RunPhaseMarker "phase.run_build.start"
+$buildStartUtc = (Get-Date).ToUniversalTime().ToString("o")
 
 $buildDuration = Measure-Command {
     dotnet @buildArgs > "$logDir\net_aspire_build.log" 2>&1
@@ -1140,8 +1147,11 @@ $buildDuration = Measure-Command {
 $buildExitCode = $lastexitcode
 if ($priorityWatcher) { stopPriorityWatcher -watcher $priorityWatcher }
 check($buildExitCode)
-removeDefenderExclusions
-restorePowerSettings
+if (-not $srvopsBench) {
+    # With -srvopsBench they stay until the replay at the end, which runs under the build's conditions.
+    removeDefenderExclusions
+    restorePowerSettings
+}
 "-- VBCSCompiler processes after build: $(@(Get-Process -Name VBCSCompiler -ErrorAction SilentlyContinue).Count)" | log
 if ($codegenRelease) {
     $optimized = @(Select-String -Path "$logDir\net_aspire_build.log" -Pattern 'HOBL codegen_release: (\S+) \(\S*\) Optimize=true' |
@@ -1203,5 +1213,33 @@ $elapsedTime,$buildTime
 Add-Content -Path $traceFile -Value $traceContent -Encoding UTF8
 
 Write-RunPhaseMarker "phase.run_results.end"
+
+# ============================================================================
+# Optional: replay of the build's compiler-server file-system operations (diagnostics)
+# ============================================================================
+if ($srvopsBench) {
+    # srvops_bench\srvops-bench.dll (same IL as on macOS) takes the compilations of the build above from this run's Roslyn
+    # logs (--since its start) and replays, per compilation, the file-system operations of the warm compiler server with
+    # the same .NET calls in the same order: per reference File.Exists and the metadata-cache timestamp, per analyzer the
+    # consistency check (MVID read) and the type-map reads, analyzer config, source and key reads, metadata reads where
+    # the server's metadata cache misses, and the outputs (real sizes, in a temporary directory next to them, deleted).
+    # 1, 4 and 8 workers, 3 passes, also with one attribute query per reference instead of two.
+    $srvopsDll = "$PSScriptRoot\srvops_bench\srvops-bench.dll"
+    $srvopsOut = "$scriptDrive\hobl_data\srvops"
+    if (-not (Test-Path $srvopsDll)) {
+        " ERROR - srvops benchmark not found: $srvopsDll" | log
+        check(1)
+    }
+    "-- srvops_bench: dotnet $srvopsDll replay $roslynLogDir $srvopsOut --since $buildStartUtc --all" | log
+    dotnet $srvopsDll replay $roslynLogDir $srvopsOut --since $buildStartUtc --all --metrics-csv $metricsFile 2>&1 | ForEach-Object { "$_" | log }
+    $srvopsExit = $LASTEXITCODE
+    if ($srvopsExit -ne 0 -or -not (Test-Path "$srvopsOut\summary.md")) {
+        " ERROR - srvops replay failed with exit code $srvopsExit" | log
+        check(1)
+    }
+    "-- srvops_bench: replayed the build's compilations; results in $srvopsOut (summary.md, srvops-replay.json, ops.csv, requests.csv), srvops_* in $metricsFile" | log
+    removeDefenderExclusions
+    restorePowerSettings
+}
 
 Exit 0

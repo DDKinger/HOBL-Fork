@@ -12,6 +12,8 @@ BUILD_ENV=""
 SHUTDOWN_BUILD_SERVERS=0
 VBCS_SHARDS=0
 CPU_BENCH=0
+ROSLYN_LOG=0
+SRVOPS_BENCH=0
 while [ $# -gt 0 ]; do
     case "$1" in
         --binlog) BINLOG_ENABLED=1 ;;
@@ -20,6 +22,8 @@ while [ $# -gt 0 ]; do
         --shutdown-build-servers) SHUTDOWN_BUILD_SERVERS=1 ;;
         --vbcs-shards) VBCS_SHARDS="$2"; shift ;;
         --cpu-bench) CPU_BENCH=1 ;;
+        --roslyn-log) ROSLYN_LOG=1 ;;
+        --srvops-bench) SRVOPS_BENCH=1 ;;
     esac
     shift
 done
@@ -203,6 +207,15 @@ if [ "$VBCS_SHARDS" -gt 1 ]; then
     export NET_ASPIRE_VBCS_TAG="$(cat "$VBCS_TAG_FILE")-"
     log "-- Compiler server shards: $VBCS_SHARDS, pipe names net-aspire-vbcs-${NET_ASPIRE_VBCS_TAG}N (CustomAfterMicrosoftCommonTargets=$SHARD_TARGETS)"
 fi
+if [ "$ROSLYN_LOG" -eq 1 ]; then
+    # Roslyn's compiler-server client (Csc task) and the servers write timestamped per-request logs (server.<pid>.log) into
+    # the existing directory named by RoslynCommandLineLogFile; the servers read it only at startup (restarted on loop 1).
+    # HOBL's upload can read files that the servers still hold open on macOS, so the logs go straight to hobl_data.
+    ROSLYN_LOG_DIR="$LOG_DIR/roslynlog"
+    mkdir -p "$ROSLYN_LOG_DIR"
+    export RoslynCommandLineLogFile="$ROSLYN_LOG_DIR"
+    log "-- Roslyn compiler-server logging: RoslynCommandLineLogFile=$ROSLYN_LOG_DIR"
+fi
 if [ "$SHUTDOWN_BUILD_SERVERS" -eq 1 ]; then
     # MSBuild nodes and VBCSCompiler outlive a build; restart them so they start with this run's environment.
     log "-- Shutting down MSBuild nodes and compiler servers"
@@ -248,6 +261,7 @@ fi
 
 log "-- Build command: ./dotnet.sh $*"
 log "-- net_aspire build started"
+BUILD_START_UTC=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 
 # Redirect output to a per-phase log so it is preserved in the results share.
 # Without redirection, stdout goes only to the RPC buffer and is lost on timeout.
@@ -286,5 +300,31 @@ build_cputime,$build_cputime
 EOF
 
 log "✓ Metrics saved to: $METRICS_FILE"
+
+# ============================================================================
+# Optional: replay of the build's compiler-server file-system operations (diagnostics)
+# ============================================================================
+if [ "$SRVOPS_BENCH" -eq 1 ]; then
+    # srvops_bench/srvops-bench.dll (same IL as on Windows) takes the compilations of the build above from the Roslyn logs
+    # (--since its start) and replays, per compilation, the file-system operations of the warm compiler server with the
+    # same .NET calls in the same order; 1, 4 and 8 workers, 3 passes, also with one attribute query per reference.
+    SRVOPS_DLL="$(cd "$(dirname "$0")" && pwd)/srvops_bench/srvops-bench.dll"
+    DOTNET_LOCAL="$BIN_DIR/.dotnet/dotnet"
+    SRVOPS_OUT="$LOG_DIR/srvops"
+    if [ "$ROSLYN_LOG" -ne 1 ] || [ ! -f "$SRVOPS_DLL" ] || [ ! -x "$DOTNET_LOCAL" ]; then
+        log " ERROR - srvops replay needs --roslyn-log, $SRVOPS_DLL and $DOTNET_LOCAL"
+        exit 1
+    fi
+    log "-- srvops_bench: $DOTNET_LOCAL $SRVOPS_DLL replay $ROSLYN_LOG_DIR $SRVOPS_OUT --since $BUILD_START_UTC --all"
+    SRVOPS_LOG="$LOG_DIR/mac_net_aspire_srvops.log"
+    "$DOTNET_LOCAL" "$SRVOPS_DLL" replay "$ROSLYN_LOG_DIR" "$SRVOPS_OUT" --since "$BUILD_START_UTC" --all --metrics-csv "$METRICS_FILE" > "$SRVOPS_LOG" 2>&1
+    SRVOPS_EXIT=$?
+    while IFS= read -r line; do log "$line"; done < "$SRVOPS_LOG"
+    if [ "$SRVOPS_EXIT" -ne 0 ] || [ ! -f "$SRVOPS_OUT/summary.md" ]; then
+        log " ERROR - srvops replay failed with exit code $SRVOPS_EXIT"
+        exit 1
+    fi
+    log "-- srvops_bench: replayed the build's compilations; results in $SRVOPS_OUT (summary.md, srvops-replay.json, ops.csv, requests.csv), srvops_* in $METRICS_FILE"
+fi
 
 exit 0

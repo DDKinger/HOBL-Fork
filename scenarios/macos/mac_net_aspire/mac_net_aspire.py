@@ -26,6 +26,7 @@ class MacNetAspire(core.app_scenario.Scenario):
     Params.setDefault(module, 'build_env', '', desc="Experiment: comma-separated NAME=VALUE environment variables for clean/restore/build, e.g. DOTNET_ThreadPool_UnfairSemaphoreSpinLimit=0. Build servers are restarted before the first loop so they pick the values up.")
     Params.setDefault(module, 'cpu_bench', '0', desc="Experiment: run the CPU benchmark (mac_net_aspire_resources/cpu_bench, same IL as on Windows) in each loop instead of clean/restore/build.", valOptions=['0', '1'])
     Params.setDefault(module, 'vbcs_shards', '0', desc="Experiment: spread compilations over N compiler servers instead of one, by setting SharedCompilationId from a hash of the project name (mac_net_aspire_resources/vbcs_shards.targets). 0 or 1 = one shared server (default).")
+    Params.setDefault(module, 'srvops_bench', '0', desc="Diagnostics: write Roslyn compiler-server logs (RoslynCommandLineLogFile) to /Users/Shared/hobl_data/roslynlog in every loop and, after the last loop's timed build, replay the file-system operations of that build's compilations as the warm compiler server does them, with the same .NET calls in the same order (mac_net_aspire_resources/srvops_bench, same IL as on Windows), with 1, 4 and 8 workers and also with one attribute query per reference instead of two. Results in /Users/Shared/hobl_data/srvops, headline numbers (srvops_*) in the results CSV. Adds a few minutes after the last build; not for timing rows.", valOptions=['0', '1'])
 
 
     def setUp(self):
@@ -43,6 +44,11 @@ class MacNetAspire(core.app_scenario.Scenario):
         if not 0 <= self.vbcs_shards <= 64:
             raise ValueError(f"{self.module}:vbcs_shards must be between 0 and 64, got {self.vbcs_shards}.")
         self.cpu_bench = Params.get(self.module, 'cpu_bench') == '1'
+        self.srvops_bench = Params.get(self.module, 'srvops_bench') == '1'
+        if self.srvops_bench and self.cpu_bench:
+            raise ValueError(f"{self.module}:srvops_bench applies to the Aspire build only; it cannot be combined with cpu_bench.")
+        if self.srvops_bench and 'RoslynCommandLineLogFile=' in self.build_env:
+            raise ValueError(f"{self.module}:srvops_bench sets RoslynCommandLineLogFile itself; remove it from build_env.")
 
         self.target = f"{self.dut_exec_path}/{self.resources}"
 
@@ -87,11 +93,15 @@ class MacNetAspire(core.app_scenario.Scenario):
             run_args += f" --vbcs-shards {self.vbcs_shards}"
         if self.cpu_bench:
             run_args += " --cpu-bench"
+        if self.srvops_bench:
+            run_args += " --roslyn-log"
         for i in range(int(self.loops)):
             logging.info(f"Running loop {i + 1}")
             # Restart MSBuild nodes and compiler servers before the first (warm-up) loop so they run with this study's settings.
             first_loop_args = " --shutdown-build-servers" if i == 0 else ""
-            self._call(["zsh", f"{self.target}/{self.module}_run.sh{run_args}{first_loop_args}"])
+            # After the last (warm) build, replay the file-system operations of its compilations.
+            last_loop_args = " --srvops-bench" if self.srvops_bench and i == int(self.loops) - 1 else ""
+            self._call(["zsh", f"{self.target}/{self.module}_run.sh{run_args}{first_loop_args}{last_loop_args}"])
 
             # TODO: Do we need to call teardown script between each loop to clear cache?
 
