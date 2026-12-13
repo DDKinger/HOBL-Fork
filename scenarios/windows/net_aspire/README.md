@@ -126,6 +126,22 @@ dotnet build Aspire.slnx --no-restore
   `srvops_*` keys in the results CSV; evidence `-- srvops_bench: replayed the build's compilations` and a `SRVOPS` line in
   the run log. Adds a few minutes after the last build; use `loops` >= 2 so that the replayed build is warm. Source:
   DevHeavyOpt `tools/analysis/roslyn/server-log/srvops-bench`.
+- Diagnostics: `net_aspire:cpu_account=1` (and `mac_net_aspire:cpu_account=1` on macOS) accounts the CPU time of the
+  whole machine during each loop's timed build, the same way on both platforms: `net_aspire_resources\cpu_account\cpu-account.dll`
+  (same IL, run by the SDK's .NET runtime) takes the cumulative CPU time of every process at the start and the end of
+  the build and once per second in between (Windows: NtQuerySystemInformation; macOS: `ps`), assigns roles from the image
+  name, command line and parent (MSBuild server `/nodemode:8`, worker nodes `/nodemode:1`, VBCSCompiler, dotnet build,
+  `dotnet_exec:<tool>`, `build_child:<name>` for other processes started by the build, shells, antivirus, kernel, system,
+  other) and counts processes alive at both ends (the MSBuild nodes and compiler servers reused by warm loops) from the
+  start and processes started during the build in full. The system-wide busy time over the same window (Windows:
+  GetSystemTimes, with DPC/interrupt time as role `interrupts`; macOS: host_statistics) also covers processes that start
+  and exit between two polls: the difference is `unattributed`, and an `est` column assigns each second's difference to
+  the processes that exited in it (short `dotnet exec` code generators). Results per loop:
+  `hobl_data\cpu_account\loop<N>.json`, `.csv` (per role), `_processes.csv`, `_samples.csv` (per second); a `CPUACCT` line
+  in the run log (busy CPU-s, % of CPUs x wall time, per role, unattributed). The tool needs about 1% of one CPU (one
+  snapshot per second; on Windows at AboveNormal priority so that snapshots are on time; on macOS one `ps` per second,
+  counted as `cpu_account`). With `etw_build_trace` the trace's `build_start`/`build_end` markers enclose the accounting
+  window of the last loop (cross-check). Compare platforms with DevHeavyOpt `tools/analysis/cpu-account/compare_cpu_account.py`.
 - `net_aspire:skip_playwright_browser_install=1` adds `-p:InstallBrowsersForPlaywright=false` to
   the timed build, matching microsoft/aspire#22815. The default `0` keeps the Aspire v17.0.0
   local Windows behavior, which runs the Playwright browser installer after build. No re-prep needed.

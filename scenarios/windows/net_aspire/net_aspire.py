@@ -37,6 +37,7 @@ class NetAspire(core.app_scenario.Scenario):
     Params.setDefault(module, 'etw_rearm_sampling', '0', desc="Diagnostics for etl_trace rows: during each timed build, run wpr -setprofint 10001 and 10000 every 2 s. On the N1X DUT a vendor display service occasionally binds a thread to every core in turn, after which ETW CPU sampling stops for good on each core; re-setting the interval was meant to re-arm it, but it does not (tested: no samples follow). Use etw_build_trace instead. Logs the number of re-arms and the profile interval.", valOptions=['0', '1'])
     Params.setDefault(module, 'etw_build_trace', '', desc="Diagnostics: record an ETW trace of the last loop's timed build only, from just before dotnet build to just after it, saved as hobl_data\\net_aspire_build.etl (wpr -filemode, -compress, -skipPdbGen; markers build_start and build_end). Value: a WPR profile file in providers\\ (e.g. vbcs_cpu_fileio.wprp, uploaded to the DUT) or a built-in WPR profile name (e.g. GeneralProfile). Use it instead of the etl_trace tool, whose trace starts at test begin: on the N1X DUT a vendor display service binds a thread to every core in turn once, 30-60 s into such a trace, after which CPU sampling stops for good on every core, so the timed builds get no CPU samples. Cannot be combined with the etl_trace tool (one WPR session at a time).")
     Params.setDefault(module, 'srvops_bench', '0', desc="Diagnostics (requires roslyn_log=1): after the last loop's timed build, replay the file-system operations of that build's compilations as the warm compiler server does them, with the same .NET calls in the same order (net_aspire_resources\\srvops_bench, same IL as on macOS), with 1, 4 and 8 workers and also with one attribute query per reference instead of two. Results in hobl_data\\srvops, headline numbers (srvops_*) in the results CSV. Adds a few minutes after the last build.", valOptions=['0', '1'])
+    Params.setDefault(module, 'cpu_account', '0', desc="Diagnostics: CPU time of the whole machine during each loop's timed build, by process role (net_aspire_resources\\cpu_account, same IL as on macOS): every process's CPU time at the start and the end of the build and once per second in between (MSBuild server and worker nodes, VBCSCompiler, dotnet build, dotnet exec tools by name, shells, antivirus, kernel, system, other), plus the system-wide busy time (GetSystemTimes), which also covers processes that start and exit between two polls. Results in hobl_data\\cpu_account\\loop<N>.json, .csv, _processes.csv and _samples.csv, a CPUACCT line per build in the run log. Costs a few ms of CPU per second.", valOptions=['0', '1'])
     Params.setDefault(module, 'cpu_bench', '0', desc="Experiment: run the CPU benchmark (net_aspire_resources\\cpu_bench, same IL as on macOS) in each loop instead of clean/restore/build.", valOptions=['0', '1'])
     Params.setDefault(module, 'vbcs_shards', '0', desc="Experiment: spread compilations over N compiler servers (VBCSCompiler processes) instead of one, by setting SharedCompilationId from a hash of the project name (net_aspire_resources\\vbcs_shards.targets). 0 or 1 = one shared server (default).")
     Params.setDefault(module, 'oss_bench', '', desc="Experiment: instead of Aspire, A/B-build these open-source repositories (comma-separated names from net_aspire_resources\\oss_bench\\repos.json, e.g. orleans,jellyfin) with the original and the patched (vbcs_patch\\VBCSCompiler.pooled.dll) compiler server, swapped in a private copy of the active .NET SDK in blocks orig,patched,patched,orig. The system install is not modified. Runs once per row (loops is ignored).")
@@ -100,6 +101,9 @@ class NetAspire(core.app_scenario.Scenario):
             raise ValueError(f"{self.module}:srvops_bench replays the last build from this run's Roslyn compiler-server logs; it requires {self.module}:roslyn_log=1.")
         if self.srvops_bench and (self.cpu_bench or self.oss_bench):
             raise ValueError(f"{self.module}:srvops_bench applies to the Aspire build only; it cannot be combined with cpu_bench or oss_bench.")
+        self.cpu_account = Params.get(self.module, 'cpu_account') == '1'
+        if self.cpu_account and (self.cpu_bench or self.oss_bench):
+            raise ValueError(f"{self.module}:cpu_account applies to the Aspire build only; it cannot be combined with cpu_bench or oss_bench.")
         self.codegen_release = Params.get(self.module, 'codegen_release') == '1'
         self.catalog_skip = Params.get(self.module, 'catalog_skip') == '1'
         self.devdrive_inputs = Params.get(self.module, 'devdrive_inputs').strip().rstrip(':\\').upper()
@@ -222,7 +226,9 @@ class NetAspire(core.app_scenario.Scenario):
             last_loop_args = " -srvopsBench" if self.srvops_bench and last_loop else ""
             if self.etw_build_trace and last_loop:
                 last_loop_args += f" -etwBuildTrace {self.etw_build_trace_arg}"
-            self._call(["pwsh", f"{self.target}\\{self.module}_run.ps1 -startTime {start_time}{run_args}{first_loop_args}{last_loop_args}"])
+            # CPU time by process role during this loop's timed build, in hobl_data\cpu_account\loop<N>.
+            cpu_account_args = f" -cpuAccountLoop {i + 1}" if self.cpu_account else ""
+            self._call(["pwsh", f"{self.target}\\{self.module}_run.ps1 -startTime {start_time}{run_args}{first_loop_args}{last_loop_args}{cpu_account_args}"])
 
 
     def tearDown(self):

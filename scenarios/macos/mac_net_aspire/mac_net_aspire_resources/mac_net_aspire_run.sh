@@ -14,6 +14,7 @@ VBCS_SHARDS=0
 CPU_BENCH=0
 ROSLYN_LOG=0
 SRVOPS_BENCH=0
+CPU_ACCOUNT_LOOP=0
 while [ $# -gt 0 ]; do
     case "$1" in
         --binlog) BINLOG_ENABLED=1 ;;
@@ -24,6 +25,7 @@ while [ $# -gt 0 ]; do
         --cpu-bench) CPU_BENCH=1 ;;
         --roslyn-log) ROSLYN_LOG=1 ;;
         --srvops-bench) SRVOPS_BENCH=1 ;;
+        --cpu-account-loop) CPU_ACCOUNT_LOOP="$2"; shift ;;
     esac
     shift
 done
@@ -260,6 +262,39 @@ if [ "$BINLOG_ENABLED" -eq 1 ]; then
 fi
 
 log "-- Build command: ./dotnet.sh $*"
+CPU_ACCOUNT_PID=""
+if [ "$CPU_ACCOUNT_LOOP" -gt 0 ]; then
+    # CPU time of the whole machine during the timed build, by process role: cpu_account/cpu-account.dll (same IL as on
+    # Windows) takes every process's CPU time (ps) at the start, once per second and at the end (MSBuild nodes and compiler
+    # servers reused from earlier loops count from the start), and the system-wide busy time from host_statistics, which
+    # also covers processes that start and exit between two polls. Writes $LOG_DIR/cpu_account/loop<N>.*.
+    CPU_ACCOUNT_DLL="$(cd "$(dirname "$0")" && pwd)/cpu_account/cpu-account.dll"
+    DOTNET_LOCAL="$BIN_DIR/.dotnet/dotnet"
+    CPU_ACCOUNT_PREFIX="$LOG_DIR/cpu_account/loop$CPU_ACCOUNT_LOOP"
+    CPU_ACCOUNT_STOP="/Users/Shared/hobl_bin/mac_net_aspire_cpu_account.stop"
+    CPU_ACCOUNT_READY="/Users/Shared/hobl_bin/mac_net_aspire_cpu_account.ready"
+    if [ ! -f "$CPU_ACCOUNT_DLL" ] || [ ! -x "$DOTNET_LOCAL" ]; then
+        log " ERROR - CPU accounting needs $CPU_ACCOUNT_DLL and $DOTNET_LOCAL"
+        exit 1
+    fi
+    mkdir -p "$LOG_DIR/cpu_account"
+    rm -f "$CPU_ACCOUNT_STOP" "$CPU_ACCOUNT_READY"
+    "$DOTNET_LOCAL" "$CPU_ACCOUNT_DLL" run "$CPU_ACCOUNT_PREFIX" --stop-file "$CPU_ACCOUNT_STOP" --ready-file "$CPU_ACCOUNT_READY" \
+        --parent-pid $$ --loop "$CPU_ACCOUNT_LOOP" < /dev/null > "$CPU_ACCOUNT_PREFIX.log" 2>&1 &
+    CPU_ACCOUNT_PID=$!
+    WAITED=0
+    while [ ! -f "$CPU_ACCOUNT_READY" ] && [ "$WAITED" -lt 600 ] && kill -0 "$CPU_ACCOUNT_PID" 2>/dev/null; do
+        sleep 0.1
+        WAITED=$((WAITED + 1))
+    done
+    if [ ! -f "$CPU_ACCOUNT_READY" ]; then
+        log " ERROR - CPU accounting did not start:"
+        while IFS= read -r line; do log "   $line"; done < "$CPU_ACCOUNT_PREFIX.log"
+        kill "$CPU_ACCOUNT_PID" 2>/dev/null
+        exit 1
+    fi
+    log "-- cpu_account: loop $CPU_ACCOUNT_LOOP, CPU time by process role during the build (pid $CPU_ACCOUNT_PID)"
+fi
 log "-- net_aspire build started"
 BUILD_START_UTC=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 
@@ -268,7 +303,28 @@ BUILD_START_UTC=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 BUILD_LOG="$LOG_DIR/mac_net_aspire_build.log"
 log "-- Build output: $BUILD_LOG"
 /usr/bin/time -p -o "$LOG_DIR/mac_net_aspire_build_time.log" ./dotnet.sh "$@" > "$BUILD_LOG" 2>&1
+BUILD_EXIT=$?
+if [ -n "$CPU_ACCOUNT_PID" ]; then
+    # The tool takes its last snapshot and exits within about 0.1 s of the stop file; give up after 120 s.
+    touch "$CPU_ACCOUNT_STOP"
+    WAITED=0
+    while kill -0 "$CPU_ACCOUNT_PID" 2>/dev/null && [ "$WAITED" -lt 1200 ]; do
+        sleep 0.1
+        WAITED=$((WAITED + 1))
+    done
+    if [ "$WAITED" -ge 1200 ]; then
+        kill "$CPU_ACCOUNT_PID" 2>/dev/null
+    fi
+    rm -f "$CPU_ACCOUNT_STOP" "$CPU_ACCOUNT_READY"
+    log "-- cpu_account: loop $CPU_ACCOUNT_LOOP results in $CPU_ACCOUNT_PREFIX.json, .csv, _processes.csv, _samples.csv"
+    while IFS= read -r line; do log "   $line"; done < "$CPU_ACCOUNT_PREFIX.log"
+fi
+[ "$BUILD_EXIT" -eq 0 ]
 check_status "Building .NET Aspire"
+if [ -n "$CPU_ACCOUNT_PID" ] && [ ! -f "$CPU_ACCOUNT_PREFIX.json" ]; then
+    log " ERROR - CPU accounting wrote no results"
+    exit 1
+fi
 
 # Parse build phase timing
 parse_time_output "$LOG_DIR/mac_net_aspire_build_time.log" "build"

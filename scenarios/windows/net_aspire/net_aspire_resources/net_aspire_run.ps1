@@ -35,6 +35,8 @@ param(
     [switch]$etwRearmSampling,
     # Record an ETW trace of the timed build only (WPR profile file or built-in profile name) to hobl_data\net_aspire_build.etl.
     [string]$etwBuildTrace = "",
+    # Loop number for the CPU time by process role during the timed build (hobl_data\cpu_account\loop<N>); 0 = off.
+    [int]$cpuAccountLoop = 0,
     [switch]$codegenRelease,
     [switch]$catalogSkip,
     # Drive letter of a Dev Drive for the compilation inputs (targeting packs, NuGet cache). Empty = unchanged.
@@ -788,6 +790,58 @@ function resetProcessPriority {
     if ($reset.Count -gt 0) { "-- Process priority: reset $($reset.Count) $name process(es) left by an earlier run to Normal: $($reset -join ', ')" | log }
 }
 
+# CPU time of the whole machine during the timed build, by process role (-cpuAccountLoop): cpu_account\cpu-account.dll
+# (same IL as on macOS) takes every process's CPU time at the start, once per second and at the end (MSBuild nodes and
+# compiler servers reused from earlier loops count from the start), and the system-wide busy time from GetSystemTimes,
+# which also covers processes that start and exit between two polls. Writes hobl_data\cpu_account\loop<N>.*.
+function startCpuAccount {
+    $dll = "$PSScriptRoot\cpu_account\cpu-account.dll"
+    if (-not (Test-Path $dll)) {
+        " ERROR - CPU accounting tool not found: $dll" | log
+        check(1)
+    }
+    $outDir = "$scriptDrive\hobl_data\cpu_account"
+    New-Item -ItemType Directory -Force $outDir | Out-Null
+    $account = @{
+        Prefix = "$outDir\loop$cpuAccountLoop"
+        StopFile = "$scriptDrive\hobl_bin\net_aspire_cpu_account.stop"
+        ReadyFile = "$scriptDrive\hobl_bin\net_aspire_cpu_account.ready"
+    }
+    Remove-Item $account.StopFile, $account.ReadyFile -Force -ErrorAction SilentlyContinue
+    $toolArgs = @("`"$dll`"", "run", "`"$($account.Prefix)`"", "--stop-file", "`"$($account.StopFile)`"", "--ready-file",
+        "`"$($account.ReadyFile)`"", "--parent-pid", $PID, "--loop", $cpuAccountLoop)
+    $account.Process = Start-Process -FilePath $dotnetCmd.Source -ArgumentList $toolArgs -WindowStyle Hidden -PassThru `
+        -RedirectStandardOutput "$($account.Prefix).log" -RedirectStandardError "$($account.Prefix).err.log"
+    $deadline = (Get-Date).AddSeconds(60)
+    while (-not (Test-Path $account.ReadyFile) -and -not $account.Process.HasExited -and (Get-Date) -lt $deadline) {
+        Start-Sleep -Milliseconds 100
+    }
+    if (-not (Test-Path $account.ReadyFile)) {
+        " ERROR - CPU accounting did not start: $((Get-Content "$($account.Prefix).log", "$($account.Prefix).err.log" -ErrorAction SilentlyContinue) -join ' ')" | log
+        Stop-Process -Id $account.Process.Id -Force -ErrorAction SilentlyContinue
+        check(1)
+    }
+    "-- cpu_account: loop $cpuAccountLoop, CPU time by process role during the build (pid $($account.Process.Id))" | log
+    return $account
+}
+
+# Returns $false if the tool wrote no results (the run fails after the build's own checks).
+function stopCpuAccount {
+    param($account)
+    New-Item -ItemType File -Force $account.StopFile | Out-Null
+    if (-not $account.Process.WaitForExit(120000)) {
+        Stop-Process -Id $account.Process.Id -Force -ErrorAction SilentlyContinue
+    }
+    Remove-Item $account.StopFile, $account.ReadyFile -Force -ErrorAction SilentlyContinue
+    "-- cpu_account: loop $cpuAccountLoop results in $($account.Prefix).json, .csv, _processes.csv, _samples.csv" | log
+    Get-Content "$($account.Prefix).log", "$($account.Prefix).err.log" -ErrorAction SilentlyContinue | ForEach-Object { "   $_" | log }
+    if (-not (Test-Path "$($account.Prefix).json")) {
+        " ERROR - CPU accounting wrote no results" | log
+        return $false
+    }
+    return $true
+}
+
 "-- net_aspire run started" | log
 Write-RunPhaseMarker "phase.run_prep.start"
 
@@ -1199,6 +1253,7 @@ if ($etwBuildTrace) {
     & wpr.exe -marker "build_start" 2>&1 | Out-Null
     "-- ETW build trace started: wpr -start $etwBuildTrace -filemode" | log
 }
+$cpuAccount = if ($cpuAccountLoop -gt 0) { startCpuAccount } else { $null }
 "-- net_aspire build started" | log
 Write-RunPhaseMarker "phase.run_prep.end"
 Write-RunPhaseMarker "phase.run_build.start"
@@ -1208,6 +1263,7 @@ $buildDuration = Measure-Command {
     dotnet @buildArgs > "$logDir\net_aspire_build.log" 2>&1
 }
 $buildExitCode = $lastexitcode
+$cpuAccountOk = if ($cpuAccount) { stopCpuAccount -account $cpuAccount } else { $true }
 if ($priorityWatcher) { stopPriorityWatcher -watcher $priorityWatcher }
 if ($profIntRearm) {
     $profIntRearm.State.Stop = $true
@@ -1232,6 +1288,7 @@ if ($etwBuildTraceFile) {
     "-- ETW build trace saved: $etwBuildTraceFile ($([math]::Round((Get-Item $etwBuildTraceFile).Length / 1GB, 2)) GB; wpr -stop took $([math]::Round($wprStopTime.Elapsed.TotalSeconds)) s)" | log
 }
 check($buildExitCode)
+if (-not $cpuAccountOk) { check(1) }
 if (-not $srvopsBench) {
     # With -srvopsBench they stay until the replay at the end, which runs under the build's conditions.
     removeDefenderExclusions
