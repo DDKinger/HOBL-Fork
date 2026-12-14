@@ -78,7 +78,14 @@ dotnet build Aspire.slnx --no-restore
   hosts probe each other's nodes and one copy keeps starting cold nodes.) The row runs once (`loops` is ignored);
   per-build results are in `hobl_data\oss_bench\<run>.ndjson`, per-repo means in the metrics CSV (`<repo>_orig`,
   `<repo>_pooled`). Clones, the SDK copy and build outputs stay in `hobl_bin\oss_bench` for later rows (source:
-  DevHeavyOpt `tools/oss-bench`).
+  DevHeavyOpt `tools/oss-bench`). With `net_aspire:cpu_account=1`, `cpu_account\cpu-account.dll` runs around every
+  measured build (`Invoke-OssBench.ps1 -CpuAccount`; not the burn-in and warm-up builds): started after the untimed
+  clean, just before the timed build, stopped right after it. Its files per build are in
+  `hobl_data\oss_bench\<run>_cpu\<repo>_b<block>_<variant>_measure<n>.*`; each build's record gets the whole machine's
+  busy/user/kernel CPU-s and the CPU-s of the compiler servers (`cpu_vbcs`), the MSBuild worker nodes and server
+  (`cpu_msbuild`), everything else (`cpu_other`) and all processes of the build (`cpu_build`); the summary in the run log
+  compares them per repository (mean, SD, n, B - A in CPU-s and %), and the metrics CSV gets
+  `<repo>_<variant>_busy_cpu_s`, `_vbcs_cpu_s` and `_msbuild_cpu_s`.
 - Experiment: `net_aspire:codegen_release=1` compiles the repo's build-time code generators optimized and without DEBUG, as in a
   Release build: ConfigurationSchemaGenerator (`CoreGenerateConfigurationSchema`, 70 `dotnet exec` per build) and
   Aspire.Hosting.Native.CodeGeneration (`GenerateNativeCSharpClient`, `GenerateNativeAts`, `GenerateProviderContract`), plus the
@@ -181,6 +188,7 @@ dotnet build Aspire.slnx --no-restore
   snapshot per second; on Windows at AboveNormal priority so that snapshots are on time; on macOS one `ps` per second,
   counted as `cpu_account`). With `etw_build_trace` the trace's `build_start`/`build_end` markers enclose the accounting
   window of the last loop (cross-check). Compare platforms with DevHeavyOpt `tools/analysis/cpu-account/compare_cpu_account.py`.
+  Together with `oss_bench`, it accounts every measured build of the OSS bench instead (see `oss_bench`); not with `cpu_bench`.
 - `net_aspire:skip_playwright_browser_install=1` adds `-p:InstallBrowsersForPlaywright=false` to
   the timed build, matching microsoft/aspire#22815. The default `0` keeps the Aspire v17.0.0
   local Windows behavior, which runs the Playwright browser installer after build. No re-prep needed.

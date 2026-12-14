@@ -58,7 +58,9 @@ param(
     [int]$ossBenchPerBlock = 2,
     # <A>:<B> compiler servers for -ossBench: orig (the SDK's own) or a vbcs_patch variant (buffered, pooled, rebuilt).
     [ValidatePattern('^(orig|buffered|pooled|rebuilt|fsopt|fsopta):(orig|buffered|pooled|rebuilt|fsopt|fsopta)$')]
-    [string]$ossBenchVariants = "orig:pooled"
+    [string]$ossBenchVariants = "orig:pooled",
+    # -ossBench: CPU time by process role during every measured build (cpu_account\cpu-account.dll, Invoke-OssBench -CpuAccount).
+    [switch]$ossBenchCpuAccount
 )
 
 # Require PowerShell > 7
@@ -1704,7 +1706,18 @@ if ($ossBench) {
     }
     $ossArgs = @{ PatchedDll = "$PSScriptRoot\vbcs_patch\$($vbcsPatchFiles[$ossPatched])"; PatchedName = $ossPatched }
     if ($ossBase -ne 'orig') { $ossArgs.BaseDll = "$PSScriptRoot\vbcs_patch\$($vbcsPatchFiles[$ossBase])"; $ossArgs.BaseName = $ossBase }
-    "-- OSS bench: repos $ossBench, $ossBase vs $ossPatched, $ossBenchPerBlock builds per block, SDK $ossSdkVersion, root $ossRoot, run $ossRunId" | log
+    if ($ossBenchCpuAccount) {
+        # The tool of -cpuAccountLoop, run by Invoke-OssBench just before each measured build (not the burn-in and warm-up
+        # builds) and stopped right after it; files in results\<run>_cpu, CPU-s in each build's record and the summary.
+        $ossCpuAccountDll = "$PSScriptRoot\cpu_account\cpu-account.dll"
+        if (-not (Test-Path $ossCpuAccountDll)) {
+            " ERROR - CPU accounting tool not found: $ossCpuAccountDll" | log
+            Exit 1
+        }
+        $ossArgs.CpuAccount = $true
+        $ossArgs.CpuAccountDll = $ossCpuAccountDll
+    }
+    "-- OSS bench: repos $ossBench, $ossBase vs $ossPatched, $ossBenchPerBlock builds per block, SDK $ossSdkVersion, root $ossRoot, run $ossRunId$(if ($ossBenchCpuAccount) { ", CPU accounting of every measured build with $ossCpuAccountDll" })" | log
     Write-RunPhaseMarker "phase.run_prep.end"
     Write-RunPhaseMarker "phase.run_build.start"
     & "$PSScriptRoot\oss_bench\Invoke-OssBench.ps1" -Root $ossRoot -SdkSource (Split-Path $dotnetCmd.Source -Parent) `
@@ -1718,6 +1731,16 @@ if ($ossBench) {
     if (-not (Test-Path "$ossRoot\results\$ossRunId.ndjson")) {
         " ERROR - OSS bench produced no results" | log
         Exit 1
+    }
+    if ($ossBenchCpuAccount) {
+        $ossCpuDir = "$ossRoot\results\${ossRunId}_cpu"
+        Copy-Item $ossCpuDir $ossOut -Recurse -Force -ErrorAction SilentlyContinue
+        $ossCpuFiles = @(Get-ChildItem "$ossCpuDir\*.json" -ErrorAction SilentlyContinue).Count
+        "-- OSS bench: CPU accounting of $ossCpuFiles measured build(s) in $ossOut\${ossRunId}_cpu" | log
+        if ($ossCpuFiles -eq 0) {
+            " ERROR - OSS bench CPU accounting wrote no results" | log
+            Exit 1
+        }
     }
     Exit 0
 }

@@ -22,8 +22,17 @@ The original DLL is put back at the end.
 Writes <Root>\results\<RunId>.ndjson (one line per build), <Root>\results\<RunId>.meta.json, logs under
 <Root>\logs\<RunId>\, and prints a per-repo summary (also with -SummaryOnly -RunId <id>).
 
+With -CpuAccount, cpu-account.dll (analysis/cpu-account) runs around every measured build (not the burn-in and warm-up
+builds): started after the untimed `dotnet clean`, just before the timed build, and stopped right after it. Its files
+(<repo>_b<block>_<variant>_measure<n>.json/.csv/_processes.csv/_samples.csv/.log) go to <Root>\results\<RunId>_cpu\; the
+build's record gets the whole machine's busy/user/kernel CPU-s over that window and the CPU-s of the compiler servers
+(cpu_vbcs), the MSBuild worker nodes + MSBuild server (cpu_msbuild), everything else (cpu_other = busy - both) and all
+processes of the build (cpu_build: also dotnet build, dotnet exec tools and build children; no Defender, kernel or
+background processes), and the summary compares them like the wall time.
+
 .EXAMPLE
 pwsh -NoProfile -File Invoke-OssBench.ps1 -Repos Polly,jellyfin -PerBlock 2
+pwsh -NoProfile -File Invoke-OssBench.ps1 -Repos eShop -PerBlock 2 -CpuAccount
 #>
 [CmdletBinding()]
 param(
@@ -49,8 +58,14 @@ param(
     [string]$NuGetMirror,
     [switch]$PrepareOnly,
     [switch]$SummaryOnly,
-    # Optional key,value CSV (HOBL metrics): <repo>_<variant>,<mean s> for measured builds, and scenario_runtime.
+    # Optional key,value CSV (HOBL metrics): <repo>_<variant>,<mean s> for measured builds, and scenario_runtime; with
+    # -CpuAccount also <repo>_<variant>_<busy|vbcs|msbuild>_cpu_s.
     [string]$MetricsCsv,
+    # CPU time of the whole machine by process role during every measured build (see .DESCRIPTION).
+    [switch]$CpuAccount,
+    # cpu-account.dll; default: ..\cpu_account\cpu-account.dll (HOBL resources layout), else the Release build in
+    # ..\analysis\cpu-account (this repository).
+    [string]$CpuAccountDll,
     [string]$RunId = (Get-Date -Format 'yyyyMMdd_HHmmss')
 )
 $ErrorActionPreference = 'Stop'
@@ -91,9 +106,47 @@ function Show-Summary {
         Log ('{0,-16} {1} {2,7:N2}s (sd {3:N2}, n {4})  {5} {6,7:N2}s (sd {7:N2}, n {8})  delta {9,6:N2}s ({10,5:N1}%)  blocks [{11}]{12}' -f $g.Name,
             $base, $sa.Mean, $sa.Sd, $sa.N, $b[0].variant, $sb.Mean, $sb.Sd, $sb.N, ($sb.Mean - $sa.Mean), (($sb.Mean - $sa.Mean) / $sa.Mean * 100), $blocks,
             $(if ($bad) { "  ($($bad.Count) failed builds excluded)" } else { '' }))
+        Show-CpuSummary $a $b $base
+    }
+}
+
+# -CpuAccount fields of the measured builds' records (CPU-s over each build's window), with their summary labels.
+$cpuFields = [ordered]@{ cpu_busy = 'cpu busy'; cpu_user = '  user'; cpu_kernel = '  kernel'; cpu_vbcs = 'vbcscompiler'; cpu_msbuild = 'msbuild'
+    cpu_other = 'other'; cpu_build = 'build procs' }
+
+function Show-CpuSummary($a, $b, [string]$base) {
+    $ca = @($a | Where-Object { $null -ne $_.PSObject.Properties['cpu_busy'] })
+    $cb = @($b | Where-Object { $null -ne $_.PSObject.Properties['cpu_busy'] })
+    if (-not $ca -or -not $cb) { return }
+    foreach ($f in $cpuFields.Keys) {
+        $va = @($ca | Where-Object { $null -ne $_.PSObject.Properties[$f] } | ForEach-Object $f)
+        $vb = @($cb | Where-Object { $null -ne $_.PSObject.Properties[$f] } | ForEach-Object $f)
+        if (-not $va -or -not $vb) { continue }
+        $sa = Get-Stats ([double[]]$va); $sb = Get-Stats ([double[]]$vb)
+        # Welch t of the difference (n per side is small: a rough guide, |t| > ~2.5-3 with 4 + 4 builds).
+        $se = [math]::Sqrt($sa.Sd * $sa.Sd / $sa.N + $sb.Sd * $sb.Sd / $sb.N)
+        $t = if ($se -gt 0) { '{0,5:N1}' -f (($sb.Mean - $sa.Mean) / $se) } else { '    -' }
+        $blocks = if ($f -in 'cpu_busy', 'cpu_vbcs') {
+            '  blocks [' + ((@($ca) + @($cb) | Group-Object block | Sort-Object { [int]$_.Name } | ForEach-Object {
+                        '{0}:{1:N0}' -f $_.Group[0].variant.Substring(0, 1).ToUpper(), ($_.Group | Measure-Object $f -Average).Average }) -join ' ') + ']'
+        } else { '' }
+        Log ('  {0,-14} {1} {2,8:N1} (sd {3,5:N1}, n {4})  {5} {6,8:N1} (sd {7,5:N1}, n {8})  delta {9,7:N1} CPU-s ({10,5:N1}%)  t {11}{12}' -f $cpuFields[$f],
+            $base, $sa.Mean, $sa.Sd, $sa.N, $cb[0].variant, $sb.Mean, $sb.Sd, $sb.N, ($sb.Mean - $sa.Mean),
+            $(if ($sa.Mean) { ($sb.Mean - $sa.Mean) / $sa.Mean * 100 } else { 0 }), $t, $blocks)
     }
 }
 if ($SummaryOnly) { Show-Summary; return }
+
+if ($CpuAccount) {
+    if (-not $CpuAccountDll) {
+        $CpuAccountDll = @("$PSScriptRoot\..\cpu_account\cpu-account.dll", "$PSScriptRoot\..\analysis\cpu-account\bin\Release\net11.0\cpu-account.dll") |
+            Where-Object { Test-Path $_ } | Select-Object -First 1
+    }
+    if (-not $CpuAccountDll -or -not (Test-Path $CpuAccountDll)) { throw "-CpuAccount: cpu-account.dll not found ($CpuAccountDll); build analysis\cpu-account or pass -CpuAccountDll" }
+    $CpuAccountDll = (Resolve-Path $CpuAccountDll).Path
+    $cpuDir = Join-Path $resultsDir "${RunId}_cpu"
+    New-Item -ItemType Directory -Force $cpuDir | Out-Null
+}
 
 foreach ($k in 'DOTNET_CLI_TELEMETRY_OPTOUT', 'DOTNET_NOLOGO', 'DOTNET_SKIP_FIRST_TIME_EXPERIENCE', 'DOTNET_CLI_WORKLOAD_UPDATE_NOTIFY_DISABLE') { Set-Item "env:$k" '1' }
 $env:DOTNET_MULTILEVEL_LOOKUP = '0'
@@ -261,18 +314,71 @@ function Set-NuGetMirror([string]$repoDir) {
 $common = @('-nologo', '-tl:off', '-p:NuGetAudit=false', '-p:TreatWarningsAsErrors=false',
     '-p:MSBuildTreatWarningsAsErrors=false', '-p:CodeAnalysisTreatWarningsAsErrors=false')
 
+# -CpuAccount: the same protocol as HOBL net_aspire_run.ps1 (startCpuAccount/stopCpuAccount). The tool runs on this SDK
+# copy's dotnet (no other .NET 11 runtime needed) at AboveNormal priority, takes a snapshot of every process's CPU time
+# and the system-wide counters at the start, once per second and when the stop file appears, and exits by itself if this
+# script dies (--parent-pid). Returns $null (build measured without CPU data) if it does not start.
+function Start-CpuAccount([string]$name, [string]$label, [int]$n) {
+    $prefix = Join-Path $cpuDir $name
+    $acct = [pscustomobject]@{ Prefix = $prefix; Stop = "$prefix.stop"; Ready = "$prefix.ready"; Process = $null }
+    Remove-Item $acct.Stop, $acct.Ready -Force -ErrorAction SilentlyContinue
+    $toolArgs = @("`"$CpuAccountDll`"", 'run', "`"$prefix`"", '--stop-file', "`"$($acct.Stop)`"", '--ready-file', "`"$($acct.Ready)`"",
+        '--parent-pid', $PID, '--loop', $n, '--label', $label)
+    $acct.Process = Start-Process -FilePath $dotnet -ArgumentList $toolArgs -WindowStyle Hidden -PassThru `
+        -RedirectStandardOutput "$prefix.log" -RedirectStandardError "$prefix.err.log"
+    $deadline = (Get-Date).AddSeconds(60)
+    while (-not (Test-Path $acct.Ready) -and -not $acct.Process.HasExited -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 100 }
+    if (-not (Test-Path $acct.Ready)) {
+        Stop-Process -Id $acct.Process.Id -Force -ErrorAction SilentlyContinue
+        Log "  cpu-account did not start: $((Get-Content "$prefix.log", "$prefix.err.log" -ErrorAction SilentlyContinue) -join ' ')"
+        return $null
+    }
+    $acct
+}
+
+# Stops the tool and returns the record fields: window, busy/user/kernel CPU-s of the whole machine, and the CPU-s of
+# the compiler servers, of the MSBuild worker nodes + server and of everything else (busy - both: dotnet build client,
+# build children, Defender, system, other users' and background processes, unattributed, ...). Measured values (not
+# "est"): these roles are long-lived processes. cpu_build = all processes of the build (also dotnet build, dotnet exec
+# tools, MSBuild task hosts and build children), i.e. busy without background noise, Defender and kernel/DPC time.
+function Stop-CpuAccount($acct) {
+    New-Item -ItemType File -Force $acct.Stop | Out-Null
+    if (-not $acct.Process.WaitForExit(120000)) { Stop-Process -Id $acct.Process.Id -Force -ErrorAction SilentlyContinue }
+    Remove-Item $acct.Stop, $acct.Ready -Force -ErrorAction SilentlyContinue
+    if (-not (Test-Path "$($acct.Prefix).json")) {
+        Log "  cpu-account wrote no results: $((Get-Content "$($acct.Prefix).log", "$($acct.Prefix).err.log" -ErrorAction SilentlyContinue) -join ' ')"
+        return $null
+    }
+    $j = Get-Content "$($acct.Prefix).json" -Raw | ConvertFrom-Json
+    foreach ($w in @($j.warnings)) { if ($w) { Log "  cpu-account warning: $w" } }
+    $role = @{}
+    foreach ($x in @($j.roles)) { $role[$x.role] = [double]$x.cpu_s }
+    $vbcs = [double]$role['vbcscompiler']
+    $msbuild = [double]$role['msbuild_node'] + [double]$role['msbuild_server']
+    $build = [double](@($role.Keys | Where-Object { $_ -match '^(vbcscompiler|msbuild_.+|dotnet_build|csc|dotnet_exec:.+|build_child:.+)$' } |
+                ForEach-Object { $role[$_] }) | Measure-Object -Sum).Sum
+    [ordered]@{ cpu_window = [double]$j.window_s; cpu_busy = [double]$j.busy_cpu_s; cpu_user = [double]$j.user_cpu_s
+        cpu_kernel = [double]$j.kernel_cpu_s; cpu_vbcs = [math]::Round($vbcs, 3); cpu_msbuild = [math]::Round($msbuild, 3)
+        cpu_other = [math]::Round([double]$j.busy_cpu_s - $vbcs - $msbuild, 3); cpu_build = [math]::Round($build, 3) }
+}
+
 function Invoke-Build($r, [string]$slnFull, [string]$variant, [int]$block, [string]$kind, [int]$n) {
-    $log = Join-Path $logDir ('{0}_b{1}_{2}_{3}{4}' -f $r.name, $block, $variant, $kind, $n)
+    $name = '{0}_b{1}_{2}_{3}{4}' -f $r.name, $block, $variant, $kind, $n
+    $log = Join-Path $logDir $name
     & $dotnet clean $slnFull -v:q @common *> "$log.clean.log"
+    $acct = if ($CpuAccount -and $kind -eq 'measure') { Start-CpuAccount $name "$($r.name)/b$block/$variant/$n" $n } else { $null }
     $sw = [Diagnostics.Stopwatch]::StartNew()
     & $dotnet build $slnFull --no-restore -v:m @common *> "$log.build.log"
     $exit = $LASTEXITCODE
     $sw.Stop()
+    $cpu = if ($acct) { Stop-CpuAccount $acct } else { $null }
     $rec = [ordered]@{ run = $RunId; repo = $r.name; variant = $variant; block = $block; kind = $kind; n = $n
         secs = [math]::Round($sw.Elapsed.TotalSeconds, 2); exit = $exit; servers = (Get-CompilerServerIds).Count
         dll = (Get-FileHash $vbcsDll).Hash.Substring(0, 8); at = (Get-Date -Format o) }
+    if ($cpu) { foreach ($k in $cpu.Keys) { $rec[$k] = $cpu[$k] } }
     ($rec | ConvertTo-Json -Compress) | Add-Content $resultsFile
-    Log ('{0,-16} b{1} {2,-7} {3,-7} #{4}: {5,8:N2}s exit {6} servers {7} dll {8}' -f $r.name, $block, $variant, $kind, $n, $rec.secs, $exit, $rec.servers, $rec.dll)
+    Log (('{0,-16} b{1} {2,-7} {3,-7} #{4}: {5,8:N2}s exit {6} servers {7} dll {8}' -f $r.name, $block, $variant, $kind, $n, $rec.secs, $exit, $rec.servers, $rec.dll) +
+        $(if ($cpu) { '  cpu busy {0:N1} (user {1:N1} kernel {2:N1}) vbcs {3:N1} msbuild {4:N1} other {5:N1} build {6:N1}' -f $cpu.cpu_busy, $cpu.cpu_user, $cpu.cpu_kernel, $cpu.cpu_vbcs, $cpu.cpu_msbuild, $cpu.cpu_other, $cpu.cpu_build } else { '' }))
     $rec
 }
 
@@ -290,9 +396,11 @@ $meta = [ordered]@{ run = $RunId; machine = $env:COMPUTERNAME; cpu = ($cpu | Sel
     ramGB = [math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB); os = [Environment]::OSVersion.VersionString
     arch = $env:PROCESSOR_ARCHITECTURE; sdk = $sdkVer; sdkRoot = $sdkRoot; blocks = $Blocks; perBlock = $PerBlock
     baseName = $BaseName; variants = @($variants.Values); repos = @($sel) }
+if ($CpuAccount) { $meta.cpuAccount = [ordered]@{ dll = $CpuAccountDll; hash = (Get-FileHash $CpuAccountDll).Hash; dir = $cpuDir } }
 $meta | ConvertTo-Json -Depth 5 | Set-Content (Join-Path $resultsDir "$RunId.meta.json")
 Log ("Run $RunId on $($meta.cpu.Trim()) ($($meta.logical) logical), SDK $sdkVer in $sdkRoot; blocks $($Blocks -join ',') x $PerBlock; " +
     "$BaseName $($variants[$BaseName].Hash.Substring(0, 8)) ($($variants[$BaseName].Version)) vs $PatchedName $($variants[$PatchedName].Hash.Substring(0, 8)) ($($variants[$PatchedName].Version))")
+if ($CpuAccount) { Log "CPU accounting of every measured build: $CpuAccountDll ($($meta.cpuAccount.hash.Substring(0, 8))) -> $cpuDir" }
 
 try {
     foreach ($r in $sel) {
@@ -337,7 +445,12 @@ try {
 Show-Summary
 if ($MetricsCsv -and (Test-Path $resultsFile)) {
     $m = @(Get-Content $resultsFile | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object { $_.kind -eq 'measure' -and $_.exit -eq 0 })
-    $lines = foreach ($g in ($m | Group-Object repo, variant)) { '{0}_{1},{2:F2}' -f $g.Group[0].repo, $g.Group[0].variant, ($g.Group | Measure-Object secs -Average).Average }
+    $lines = @(foreach ($g in ($m | Group-Object repo, variant)) { '{0}_{1},{2:F2}' -f $g.Group[0].repo, $g.Group[0].variant, ($g.Group | Measure-Object secs -Average).Average })
+    foreach ($g in ($m | Where-Object { $null -ne $_.PSObject.Properties['cpu_busy'] } | Group-Object repo, variant)) {
+        foreach ($k in 'busy', 'vbcs', 'msbuild') {
+            $lines += '{0}_{1}_{2}_cpu_s,{3:F1}' -f $g.Group[0].repo, $g.Group[0].variant, $k, ($g.Group | Measure-Object "cpu_$k" -Average).Average
+        }
+    }
     $lines += 'scenario_runtime,{0:F2}' -f ($m | Measure-Object secs -Sum).Sum
     Set-Content $MetricsCsv ($lines -join "`n") -NoNewline
 }
