@@ -91,7 +91,8 @@ dotnet build Aspire.slnx --no-restore
   `net_aspire_resources\catalog_skip.targets` redefines the target empty, which also removes its AfterTargets hook. With
   `codegen_release=1` as well, the run script writes `hobl_bin\net_aspire_after_dbt.targets` importing both files. Evidence:
   `GenerateCatalogFiles skipped: 0 catalog file(s) generated in this build`.
-- Experiment: `net_aspire:illink_analyzers=off|new` changes the ILLink Roslyn analyzers, i.e. the trim, AOT and single-file
+- Experiment: `net_aspire:illink_analyzers=off|new` (and `mac_net_aspire:illink_analyzers=off|new` on macOS, see the end of
+  this item) changes the ILLink Roslyn analyzers, i.e. the trim, AOT and single-file
   analyzers in `ILLink.RoslynAnalyzer.dll` of the `Microsoft.NET.ILLink.Tasks` package that the SDK references implicitly in
   `IsAotCompatible`, `IsTrimmable` and `PublishAot` projects (one version per target framework: `11.0.0` for net11.0 and
   `10.0.15` for net10.0 with SDK 11.0.100; about 100 CPU-s of an Aspire build, mostly `GetFlags` -> `GetDisplayName`).
@@ -118,6 +119,16 @@ dotnet build Aspire.slnx --no-restore
   file version ..., sha256=...)` or `... no ILLink analyzer among N Analyzer item(s)`; the run fails if `off` still has the
   analyzer or `new` has another file. After the build: `-- ILLink analyzers off: removed in N project build(s) ...` resp.
   `-- ILLink analyzers new: N file(s) replaced, 0 changed during the build; CS8032/CS9057 for ILLink in the build log: 0`.
+  On macOS, `mac_net_aspire:illink_analyzers` does the same with copies of the same files in `mac_net_aspire_resources`
+  (`illink_analyzers_off.targets`, `illink_analyzer/`; the DLLs are IL only) and the same log lines (with `/` paths), through
+  `mac_net_aspire_resources/illink_analyzers.sh`, which the run script and the new `mac_net_aspire_teardown.sh` (run by
+  tearDown before the clean) source. `off` exports `CustomAfterDirectoryBuildTargets` (appended to a value from
+  `build_env`). `new` reads `packageFolders` and the library paths of `artifacts/obj/*/project.assets.json` with awk (the DUT
+  has no jq, and python3 may be only the Xcode stub), so `NUGET_PACKAGES` or `~/.nuget/packages` is followed as the build
+  resolves it; state in `/Users/Shared/hobl_bin/mac_net_aspire_illink_analyzer.txt` and `.../mac_net_aspire_illink_analyzer/`.
+  Whenever the files change, the run script runs `build-server shutdown` and, with `vbcs_shards`, writes a new shard pipe-name
+  tag, so the compilations that follow start new shard servers. The probe runs `./dotnet.sh msbuild` with the build's
+  environment; file and product versions come from the version resource of the DLL.
   No re-prep needed.
 - Experiment: `net_aspire:devdrive_inputs=E` puts the compilation inputs on the Dev Drive E: (ReFS; only allowed file-system
   filters attach): `dotnet\packs` (the targeting-pack reference assemblies of every compilation) is mirrored to

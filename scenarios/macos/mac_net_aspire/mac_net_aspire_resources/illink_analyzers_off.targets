@@ -1,0 +1,38 @@
+<Project>
+  <!--
+    net_aspire illink_analyzers=off (upper-bound control): the trim, AOT and single-file analyzers do not run in any
+    project. They live in ILLink.RoslynAnalyzer.dll (with ILLink.CodeFixProvider.dll) of the Microsoft.NET.ILLink.Tasks
+    package, which the SDK references implicitly when IsAotCompatible, IsTrimmable, PublishAot, PublishTrimmed or an
+    Enable*Analyzer property is true (_RequiresILLinkPack); NuGet adds the package's analyzers\dotnet\cs files as Analyzer
+    items in ResolveLockFileAnalyzers, and the analyzers then check EnableTrimAnalyzer, EnableAotAnalyzer and
+    EnableSingleFileAnalyzer themselves. Removing the Analyzer items here, instead of changing those properties (the
+    analyzer would still be loaded by every compilation) or _RequiresILLinkPack (no package: restore, runtime pack
+    selection and the IsTrimmable/IsAotCompatible assembly metadata from the package's targets would change), keeps
+    restore and everything else as in the default build, so the build without restore uses an unchanged assets file.
+    Imported through CustomAfterDirectoryBuildTargets. The second target removes items that something added after
+    ResolveLockFileAnalyzers. Each project build that had them prints a "HOBL illink_analyzers=off" line.
+  -->
+  <Target Name="HoblIllinkAnalyzersOff" AfterTargets="ResolveLockFileAnalyzers">
+    <ItemGroup>
+      <_HoblIllinkAnalyzer Include="@(Analyzer)" Condition="'%(Filename)' == 'ILLink.RoslynAnalyzer' or '%(Filename)' == 'ILLink.CodeFixProvider'" />
+      <Analyzer Remove="@(_HoblIllinkAnalyzer)" />
+    </ItemGroup>
+    <Message Importance="high" Condition="'@(_HoblIllinkAnalyzer)' != ''"
+             Text="HOBL illink_analyzers=off: $(MSBuildProjectName) ($(TargetFramework)) removed @(_HoblIllinkAnalyzer->'%(Filename)%(Extension) %(NuGetPackageVersion)', ', ')" />
+    <ItemGroup>
+      <_HoblIllinkAnalyzer Remove="@(_HoblIllinkAnalyzer)" />
+    </ItemGroup>
+  </Target>
+
+  <Target Name="HoblIllinkAnalyzersOffBeforeCompile" BeforeTargets="CoreCompile">
+    <ItemGroup>
+      <_HoblIllinkAnalyzer Include="@(Analyzer)" Condition="'%(Filename)' == 'ILLink.RoslynAnalyzer' or '%(Filename)' == 'ILLink.CodeFixProvider'" />
+      <Analyzer Remove="@(_HoblIllinkAnalyzer)" />
+    </ItemGroup>
+    <Message Importance="high" Condition="'@(_HoblIllinkAnalyzer)' != ''"
+             Text="HOBL illink_analyzers=off: $(MSBuildProjectName) ($(TargetFramework)) removed before CoreCompile @(_HoblIllinkAnalyzer->'%(FullPath)', ', ')" />
+    <ItemGroup>
+      <_HoblIllinkAnalyzer Remove="@(_HoblIllinkAnalyzer)" />
+    </ItemGroup>
+  </Target>
+</Project>

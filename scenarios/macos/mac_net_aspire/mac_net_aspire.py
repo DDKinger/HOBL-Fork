@@ -27,6 +27,7 @@ class MacNetAspire(core.app_scenario.Scenario):
     Params.setDefault(module, 'cpu_bench', '0', desc="Experiment: run the CPU benchmark (mac_net_aspire_resources/cpu_bench, same IL as on Windows) in each loop instead of clean/restore/build.", valOptions=['0', '1'])
     Params.setDefault(module, 'vbcs_shards', '0', desc="Experiment: spread compilations over N compiler servers instead of one, by setting SharedCompilationId from a hash of the project name (mac_net_aspire_resources/vbcs_shards.targets). 0 or 1 = one shared server (default).")
     Params.setDefault(module, 'cpu_account', '0', desc="Diagnostics: CPU time of the whole machine during each loop's timed build, by process role (mac_net_aspire_resources/cpu_account, same IL as on Windows): every process's CPU time (ps) at the start and the end of the build and once per second in between (MSBuild server and worker nodes, VBCSCompiler, dotnet build, dotnet exec tools by name, shells, antivirus, kernel, system, other), plus the system-wide busy time (host_statistics), which also covers processes that start and exit between two polls. Results in /Users/Shared/hobl_data/cpu_account/loop<N>.json, .csv, _processes.csv and _samples.csv, a CPUACCT line per build in the run log. Costs one ps per second.", valOptions=['0', '1'])
+    Params.setDefault(module, 'illink_analyzers', '', desc="Experiment: the ILLink Roslyn analyzers (trim, AOT and single-file analyzers: ILLink.RoslynAnalyzer.dll of the Microsoft.NET.ILLink.Tasks package that the SDK references in IsAotCompatible, IsTrimmable and PublishAot projects), as net_aspire:illink_analyzers on Windows, with the same files. off = upper-bound control: removed from the Analyzer items of every project by mac_net_aspire_resources/illink_analyzers_off.targets (through CustomAfterDirectoryBuildTargets), restore unchanged. new = after the restore, ILLink.RoslynAnalyzer.dll and ILLink.CodeFixProvider.dll of every Microsoft.NET.ILLink.Tasks version in the build's assets files (11.0.0 and 10.0.15 with SDK 11.0.100) are replaced in the NuGet global packages folder by mac_net_aspire_resources/illink_analyzer, an official .NET 12 build that contains dotnet/runtime#134732 and #134594 (see PROVENANCE.txt); build servers are restarted (with vbcs_shards: new shard pipe names) whenever the files change, and the originals are restored (hash-checked) by the next run without new and by mac_net_aspire_teardown.sh. Both log evidence after each restore (the Analyzer items of src/Components/Aspire.Npgsql per target framework) and fail if it does not hold. Empty = unchanged.", valOptions=['', 'off', 'new'])
     Params.setDefault(module, 'srvops_bench', '0', desc="Diagnostics: write Roslyn compiler-server logs (RoslynCommandLineLogFile) to /Users/Shared/hobl_data/roslynlog in every loop and, after the last loop's timed build, replay the file-system operations of that build's compilations as the warm compiler server does them, with the same .NET calls in the same order (mac_net_aspire_resources/srvops_bench, same IL as on Windows), with 1, 4 and 8 workers and also with one attribute query per reference instead of two. Results in /Users/Shared/hobl_data/srvops, headline numbers (srvops_*) in the results CSV. Adds a few minutes after the last build; not for timing rows.", valOptions=['0', '1'])
 
 
@@ -53,6 +54,11 @@ class MacNetAspire(core.app_scenario.Scenario):
         self.cpu_account = Params.get(self.module, 'cpu_account') == '1'
         if self.cpu_account and self.cpu_bench:
             raise ValueError(f"{self.module}:cpu_account applies to the Aspire build only; it cannot be combined with cpu_bench.")
+        self.illink_analyzers = Params.get(self.module, 'illink_analyzers').strip().lower()
+        if self.illink_analyzers not in ('', 'off', 'new'):
+            raise ValueError(f"{self.module}:illink_analyzers must be empty, 'off' or 'new', got {self.illink_analyzers!r}.")
+        if self.illink_analyzers and self.cpu_bench:
+            raise ValueError(f"{self.module}:illink_analyzers applies to the Aspire build only; it cannot be combined with cpu_bench.")
 
         self.target = f"{self.dut_exec_path}/{self.resources}"
 
@@ -99,6 +105,8 @@ class MacNetAspire(core.app_scenario.Scenario):
             run_args += " --cpu-bench"
         if self.srvops_bench:
             run_args += " --roslyn-log"
+        if self.illink_analyzers:
+            run_args += f" --illink-analyzers {self.illink_analyzers}"
         for i in range(int(self.loops)):
             logging.info(f"Running loop {i + 1}")
             # Restart MSBuild nodes and compiler servers before the first (warm-up) loop so they run with this study's settings.
@@ -118,6 +126,8 @@ class MacNetAspire(core.app_scenario.Scenario):
         core.app_scenario.Scenario.tearDown(self)
 
         logging.info("Executing teardown script.")
+        # Puts back the ILLink analyzer files that an illink_analyzers=new run replaced in the NuGet folder (no-op otherwise).
+        self._call(["zsh", f"{self.target}/{self.module}_teardown.sh"])
         self._call(["zsh", '-c "cd /Users/Shared/hobl_bin/aspire_v17; ./dotnet.sh clean Aspire.slnx"'])
 
 
