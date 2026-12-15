@@ -1,0 +1,9 @@
+<Project>
+  <!--
+    net_aspire catalog_skip=1: Aspire.ProjectTemplates runs GenerateCatalogFiles on Windows only. It starts PowerShell to
+    write a catalog definition for the template .js files and runs makecat.exe; the resulting .cat is signed only by the
+    official build (eng/Signing.props). Redefining the target empty here (imported after the project file) replaces it,
+    including its AfterTargets/BeforeTargets hooks, so it no longer runs.
+  -->
+  <Target Name="GenerateCatalogFiles" />
+</Project>

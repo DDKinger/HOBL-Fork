@@ -1,0 +1,29 @@
+<Project>
+  <!--
+    net_aspire codegen_release=1: compile the Aspire v17 build-time code generators, and the projects whose code they
+    load, optimized and without DEBUG as in a Release build. The Debug build runs them through `dotnet exec` from their
+    Debug output: ConfigurationSchemaGenerator (CoreGenerateConfigurationSchema, once per component project) and
+    Aspire.Hosting.Native.CodeGeneration (GenerateNativeCSharpClient, GenerateNativeAts, GenerateProviderContract).
+    Output paths and the amount of build work stay the same; only the IL and the DebuggableAttribute change.
+    Imported through CustomAfterDirectoryBuildTargets, the last import of Microsoft.Common.targets, so neither the repo's
+    Directory.Build.targets nor the Arcade SDK can override it.
+  -->
+  <PropertyGroup>
+    <HoblCodegenRelease Condition="'$(MSBuildProjectName)' == 'ConfigurationSchemaGenerator' or
+                                   '$(MSBuildProjectName)' == 'Aspire.Hosting.Native.CodeGeneration' or
+                                   '$(MSBuildProjectName)' == 'Aspire.Hosting.Native.Core' or
+                                   '$(MSBuildProjectName)' == 'Aspire.Hosting.Ats.Abstractions' or
+                                   '$(MSBuildProjectName)' == 'Aspire.Hosting.CodeGeneration.TypeScript' or
+                                   '$(MSBuildProjectName)' == 'Aspire.TypeSystem'">true</HoblCodegenRelease>
+  </PropertyGroup>
+
+  <PropertyGroup Condition="'$(HoblCodegenRelease)' == 'true'">
+    <Optimize>true</Optimize>
+    <!-- DEBUG is the implicit configuration define, appended later by Microsoft.NET.Sdk.CSharp.targets. -->
+    <DisableImplicitConfigurationDefines>true</DisableImplicitConfigurationDefines>
+  </PropertyGroup>
+
+  <Target Name="HoblCodegenReleaseEvidence" BeforeTargets="CoreCompile" Condition="'$(HoblCodegenRelease)' == 'true'">
+    <Message Importance="high" Text="HOBL codegen_release: $(MSBuildProjectName) ($(TargetFramework)) Optimize=$(Optimize) DefineConstants=$(DefineConstants)" />
+  </Target>
+</Project>

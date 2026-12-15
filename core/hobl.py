@@ -99,6 +99,7 @@ params.setDefault('global', 'attempts', '1', desc="How many times to re-attempt 
 params.setDefault('global', 'tools', '', desc="Space-separated list of tools to run with each non-prep scenario.", multiple=True)
 params.setDefault('global', 'prep_tools', '', desc="Space-separated list of tools to run with each prep scenario.", multiple=True)
 params.setDefault('global', 'trace_filemode', '1', desc="Whether to run ETL traces in filemode (1) or memory mode (0).", valOptions=["1", "0"])
+params.setDefault('global', 'trace_skip_pdbgen', '0', desc="Pass -skipPdbGen to wpr -stop (1) to skip generating NGEN/embedded .NET PDBs next to the ETL. Avoids long *.etl.EmbeddedPdbs paths when copying results; managed frames of those modules lose symbols.", valOptions=["0", "1"])
 params.setDefault('global', 'typing_delay', '200', desc="Milliseconds between injected key strokes.")
 params.setDefault('global', 'local_execution', '0')
 params.setDefault('global', 'phase_reporting', '0')
