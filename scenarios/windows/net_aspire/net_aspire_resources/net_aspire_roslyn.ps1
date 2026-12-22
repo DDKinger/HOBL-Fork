@@ -2,10 +2,12 @@
 # Licensed under the MIT license. See LICENSE file in the project root for full license information.
 
 param(
-    [Parameter(Mandatory)][ValidateSet('B', 'C', 'Recover')][string]$Variant,
+    [Parameter(Mandatory)][ValidateSet('A', 'B', 'C', 'Recover')][string]$Variant,
     [ValidateRange(1, 2147483647)][int]$Loops = 1,
     [string]$StartTime = (Get-Date).ToString('o'),
-    [switch]$Binlog
+    [switch]$Binlog,
+    [switch]$DefenderExclusion,
+    [switch]$MSBuildWindowsThreadPool
 )
 
 $ErrorActionPreference = 'Stop'
@@ -37,7 +39,19 @@ function Restore-CompilerServer {
     if ($current -eq $patchHash) {
         if ((Get-Hash $backup) -ne $record.hash) { throw " ERROR - Invalid backup: $backup" }
         Stop-CompilerServer $stock
-        [IO.File]::Move($backup, $stock, $true)
+        # Roslyn can release its server mutex before Windows releases the mapped DLL.
+        for ($attempt = 1; ; $attempt++) {
+            try {
+                [IO.File]::Move($backup, $stock, $true)
+                break
+            } catch [UnauthorizedAccessException], [IO.IOException] {
+                if ($attempt -ge 10 -or (Get-Hash $stock) -ne $patchHash -or (Get-Hash $backup) -ne $record.hash) {
+                    throw
+                }
+                Write-Warning "SDK DLL still in use; retrying restore in one second (attempt $attempt)."
+                Start-Sleep -Seconds 1
+            }
+        }
     }
     if ((Get-Hash $stock) -ne $record.hash) {
         throw " ERROR - SDK changed unexpectedly. Retaining recovery information at $pending."
@@ -102,26 +116,37 @@ $bin = Join-Path (Split-Path $dotnet) 'sdk\11.0.100\Roslyn\bincore'
 $stock = Join-Path $bin 'VBCSCompiler.dll'
 $backup = "$stock.hobl-original"
 Write-Host "-- Roslyn variant $Variant, dotnet: $dotnet"
+. "$PSScriptRoot\net_aspire_conditions.ps1"
 
 $lock = [Threading.Mutex]::new($false, 'Global\HOBL_net_aspire_roslyn')
 try {
     try { $acquired = $lock.WaitOne(0) }
     catch [Threading.AbandonedMutexException] { $acquired = $true }
     if (!$acquired) { throw ' ERROR - Another Roslyn experiment is running.' }
-    Restore-CompilerServer
+    Restore-AspireStudy
     if ($Variant -eq 'Recover') { return }
     Set-Location -LiteralPath "$scriptDrive\aspire"
+    $revision = git rev-parse HEAD
+    if ($LASTEXITCODE -or $revision -ne '23127cfd3d0233fb92c258e9cbbb441d6fa00364') {
+        throw " ERROR - Unexpected Aspire checkout: $revision"
+    }
+    Write-Host "-- Aspire commit: $revision"
     $version = & $dotnet --version
     if ($LASTEXITCODE -or $version -ne '11.0.100') { throw " ERROR - Expected .NET SDK 11.0.100, found $version." }
     $original = Get-Hash $stock
     if ($original -notin $stockHashes) { throw " ERROR - Unexpected SDK compiler server: $stock" }
+    if ($MSBuildWindowsThreadPool) { Enable-MSBuildWindowsPool }
     if ($Variant -eq 'B') {
         $server = $stock
         $expected = $patchHash
         Install-CompilerServer
-    } else {
+    } elseif ($Variant -eq 'C') {
         $server = Use-RoslynMain
         $expected = $mainHash
+        Stop-CompilerServer $server
+    } else {
+        $server = $stock
+        $expected = $original
         Stop-CompilerServer $server
     }
     if ((Get-Hash $server) -ne $expected) { throw " ERROR - Wrong compiler server: $server" }
@@ -129,8 +154,22 @@ try {
     $lastCpu = 0
     foreach ($round in 1..$Loops) {
         Write-Host "-- Running loop $round"
-        & "$PSScriptRoot\net_aspire_run.ps1" -startTime $StartTime -binlog:$Binlog
-        if ($LASTEXITCODE) { throw " ERROR - Aspire run failed at loop $round." }
+        try {
+            if ($DefenderExclusion) { Add-AspirePaths }
+            & "$PSScriptRoot\net_aspire_run.ps1" -startTime $StartTime -binlog:$Binlog
+            if ($LASTEXITCODE) { throw " ERROR - Aspire run failed at loop $round." }
+        } finally {
+            if ($DefenderExclusion) { Restore-AspirePaths }
+        }
+        if ($MSBuildWindowsThreadPool) {
+            $workers = @(Get-AspireMSBuild)
+            $written = (Get-Item -LiteralPath $config).LastWriteTimeUtc
+            if (!$workers.Count -or ($workers | Where-Object { $_.CreationDate.ToUniversalTime() -lt $written }) -or
+                (Get-Hash $config) -ne (Get-Content -LiteralPath $msbuildPending -Raw).Trim()) {
+                throw ' ERROR - Cannot verify new MSBuild worker configuration.'
+            }
+            Write-Host "-- Verified $($workers.Count) MSBuild processes started after the runtime config change."
+        }
         $processes = @(Get-CimInstance Win32_Process -Filter "Name='VBCSCompiler.exe' OR Name='dotnet.exe'" | Where-Object {
             $_.ExecutablePath -eq [IO.Path]::ChangeExtension($server, 'exe') -or
                 ($_.Name -eq 'dotnet.exe' -and $_.CommandLine -and $_.CommandLine.Contains($server, [StringComparison]::OrdinalIgnoreCase))
@@ -144,7 +183,7 @@ try {
     }
 } finally {
     try {
-        if ($acquired -and $Variant -eq 'B') { Restore-CompilerServer }
+        if ($acquired) { Restore-AspireStudy }
         if ($acquired -and $Variant -eq 'C' -and $server) { Stop-CompilerServer $server }
     } finally {
         if ($acquired) { $lock.ReleaseMutex() }

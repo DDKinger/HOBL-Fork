@@ -24,9 +24,16 @@ class NetAspire(core.app_scenario.Scenario):
     Params.setDefault(module, 'roslyn_variant', 'A',
                       desc="A: stock SDK; B: replace only VBCSCompiler.dll; C: isolated Roslyn main toolset.",
                       valOptions=['A', 'B', 'C'])
+    Params.setDefault(module, 'defender_exclusion', '0',
+                      desc="Lab only: temporarily exclude the Aspire, NuGet and dotnet directories.",
+                      valOptions=['0', '1'])
+    Params.setDefault(module, 'msbuild_windows_threadpool', '0',
+                      desc="Lab only: use the Windows thread pool for MSBuild, not the compiler server.",
+                      valOptions=['0', '1'])
 
     def _recover_roslyn(self):
-        if self._check_remote_file_exists("net_aspire_roslyn.pending"):
+        if any(self._check_remote_file_exists(f"net_aspire_{name}.pending")
+               for name in ('roslyn', 'paths', 'msbuild')):
             self._call(["pwsh", f"{self.target}\\net_aspire_roslyn.ps1 -Variant Recover"])
 
 
@@ -36,6 +43,14 @@ class NetAspire(core.app_scenario.Scenario):
         self.loops = Params.get(self.module, 'loops')
         self.binlog = Params.get(self.module, 'binlog') == '1'
         self.roslyn = Params.get(self.module, 'roslyn_variant')
+        self.experiment_args = ""
+        for option, switch in [('defender_exclusion', '-DefenderExclusion'),
+                               ('msbuild_windows_threadpool', '-MSBuildWindowsThreadPool')]:
+            value = Params.get(self.module, option)
+            if value not in ('0', '1'):
+                self.fail(f"net_aspire:{option} must be 0 or 1")
+            if value == '1':
+                self.experiment_args += f" {switch}"
         payloads = {'A': None, 'B': 'VBCSCompiler.dll', 'C': 'roslyn-main.zip'}
         if self.roslyn not in payloads:
             self.fail("net_aspire:roslyn_variant must be A, B or C")
@@ -71,11 +86,11 @@ class NetAspire(core.app_scenario.Scenario):
     def runTest(self):
         start_time = datetime.now().astimezone().isoformat()
         run_args = " -binlog" if self.binlog else ""
-        if self.roslyn != 'A':
+        if self.roslyn != 'A' or self.experiment_args:
             loops = int(self.loops)
             logging.info("Running Roslyn variant %s, %d builds", self.roslyn, loops)
             self._call(["pwsh", f"{self.target}\\net_aspire_roslyn.ps1 -Variant {self.roslyn} "
-                               f"-Loops {loops} -StartTime {start_time}{run_args}"],
+                               f"-Loops {loops} -StartTime {start_time}{run_args}{self.experiment_args}"],
                        timeout=1800 * loops)
             return
         for i in range(int(self.loops)):
@@ -85,7 +100,7 @@ class NetAspire(core.app_scenario.Scenario):
 
     def tearDown(self):
         logging.info("Performing teardown.")
-        if self.roslyn == 'B':
+        if self.roslyn == 'B' or self.experiment_args:
             self._recover_roslyn()
         # Call base class tearDown() to stop measurment, copy back data from DUT, and call tool callbacks
         core.app_scenario.Scenario.tearDown(self)
