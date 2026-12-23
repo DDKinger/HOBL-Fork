@@ -58,8 +58,22 @@ if ($WorkloadDrive) {
         Set-Location -LiteralPath $layout.Source -ErrorAction Stop
         $env:DOTNET_INSTALL_DIR = Split-Path (Get-Command dotnet.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
         "-- Cleaning $($layout.Source)" | log
-        dotnet clean Aspire.slnx >> $logFile 2>&1
-        if ($LASTEXITCODE) { throw " ERROR - dotnet clean failed: $LASTEXITCODE" }
+        for ($attempt = 1; $attempt -le 2; $attempt++) {
+            $cleanLog = "$logFile.clean$attempt"
+            dotnet clean Aspire.slnx > $cleanLog 2>&1
+            $code = $LASTEXITCODE
+            if (!$code) {
+                "-- Teardown clean succeeded on attempt $attempt" | log
+                break
+            }
+            # The normal result upload precedes teardown, so preserve errors in the host log too.
+            Write-Warning "Teardown clean attempt $attempt failed ($code)."
+            Get-Content -LiteralPath $cleanLog -Tail 25 | ForEach-Object { Write-Host $_ }
+            if ($attempt -eq 2) { throw " ERROR - dotnet clean failed: $code" }
+            dotnet build-server shutdown 2>&1 | log
+            if ($LASTEXITCODE) { throw " ERROR - Build server shutdown failed: $LASTEXITCODE" }
+            Start-Sleep -Seconds 2
+        }
     } finally {
         dotnet build-server shutdown 2>&1 | log
         if ($LASTEXITCODE) { throw " ERROR - Build server shutdown failed: $LASTEXITCODE" }

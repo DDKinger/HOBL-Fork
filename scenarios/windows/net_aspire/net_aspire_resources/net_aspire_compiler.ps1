@@ -24,8 +24,13 @@ function Stop-AspireShards {
         & $dotnet $stock "-pipename:net-aspire-vbcs-$tag-$i" -shutdown
         if ($LASTEXITCODE) { throw " ERROR - Failed to shut down compiler shard $i." }
     }
-    $remaining = Get-CimInstance Win32_Process -Filter "Name='VBCSCompiler.exe' OR Name='dotnet.exe'" |
-        Where-Object { $_.CommandLine -like "*net-aspire-vbcs-$tag-*" }
+    $deadline = (Get-Date).AddSeconds(10)
+    do {
+        $remaining = Get-CimInstance Win32_Process -Filter "Name='VBCSCompiler.exe' OR Name='dotnet.exe'" |
+            Where-Object { $_.CommandLine -like "*net-aspire-vbcs-$tag-*" }
+        if (!$remaining) { break }
+        Start-Sleep -Milliseconds 250
+    } while ((Get-Date) -lt $deadline)
     if ($remaining) { throw ' ERROR - Compiler shard still active.' }
     Remove-Item -LiteralPath $shardPending
     Write-Host '-- Verified shutdown of 4 compiler shards'
