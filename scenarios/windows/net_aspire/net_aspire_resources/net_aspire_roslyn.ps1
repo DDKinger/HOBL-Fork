@@ -7,6 +7,8 @@ param(
     [string]$StartTime = (Get-Date).ToString('o'),
     [switch]$Binlog,
     [switch]$RoslynLog,
+    [switch]$FourShards,
+    [switch]$NewILLink,
     [switch]$DefenderExclusion,
     [switch]$MSBuildWindowsThreadPool,
     [string]$WorkloadDrive = ""
@@ -120,6 +122,7 @@ $backup = "$stock.hobl-original"
 Write-Host "-- Roslyn variant $Variant, dotnet: $dotnet"
 . "$PSScriptRoot\net_aspire_workload.ps1"
 . "$PSScriptRoot\net_aspire_conditions.ps1"
+. "$PSScriptRoot\net_aspire_compiler.ps1"
 
 $lock = [Threading.Mutex]::new($false, 'Global\HOBL_net_aspire_roslyn')
 try {
@@ -139,6 +142,14 @@ try {
     if ($LASTEXITCODE -or $version -ne '11.0.100') { throw " ERROR - Expected .NET SDK 11.0.100, found $version." }
     $original = Get-Hash $stock
     if ($original -notin $stockHashes) { throw " ERROR - Unexpected SDK compiler server: $stock" }
+    if (($FourShards -or $NewILLink) -and ($RoslynLog -or $Variant -eq 'C')) {
+        throw ' ERROR - Sharding and ILLink studies require stock or server-only Roslyn without logging.'
+    }
+    if ($NewILLink) { Enable-AspireILLink }
+    if ($FourShards) {
+        Enable-AspireShards
+        $shardCpu = @{}
+    }
     if ($RoslynLog) {
         if ($Variant -eq 'C') { throw ' ERROR - Request logging requires the stock or server-only toolchain.' }
         $logDir = "$scriptDrive\hobl_data\roslynlog"
@@ -193,6 +204,11 @@ try {
             $_.ExecutablePath -eq [IO.Path]::ChangeExtension($server, 'exe') -or
                 ($_.Name -eq 'dotnet.exe' -and $_.CommandLine -and $_.CommandLine.Contains($server, [StringComparison]::OrdinalIgnoreCase))
         })
+        if ($NewILLink) { Test-AspireILLink }
+        if ($FourShards) {
+            Test-AspireShards $processes $shardCpu
+            continue
+        }
         if ($processes.Count -ne 1) { throw " ERROR - Expected one compiler server for $server." }
         $proc = Get-Process -Id $processes[0].ProcessId
         if ($RoslynLog -and !(Test-Path -LiteralPath "$logDir\server.$($proc.Id).log")) {

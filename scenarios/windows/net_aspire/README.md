@@ -80,6 +80,20 @@ the per-build CPU samples. Measure request-read latency from the client's pipe c
 server's `Received request`, matching by request ID and build window. Do not mix diagnostic build
 times with the normal timing study. The CPU sampler is the same tool as in commit `9d2370d`.
 
+## Lab-only combined studies
+
+`net_aspire:vbcs_shards=4` assigns projects to four compiler pipes by stable project-name hash.
+The task verifies CPU activity on all four servers and shuts down only its own named pipes. The
+default is one server. `net_aspire:illink_analyzers=new` redirects only existing ILLink analyzer
+inputs to the hash-checked pair described in `illink_analyzer\PROVENANCE.txt`. They are staged
+under the selected package root; no installed NuGet package is modified. Both options require
+the stock or server-only toolchain without request logging. Use explicit workload drives.
+
+For the AC-only power comparison, add the `ppm_core_parking_epp_sched` tool on top of Best
+Performance. Verify `PPM VERIFIED` and `PPM RESTORE VERIFIED` in `hobl.log`. The tool tracks
+scheme and overlay values separately, leaves unset overlay keys inherited, and keeps its
+pending state outside the per-task results until restoration is verified.
+
 ## Notes
 
 - On ARM64, HOBL points `DOTNET_INSTALL_DIR` at the system dotnet to avoid pulling an

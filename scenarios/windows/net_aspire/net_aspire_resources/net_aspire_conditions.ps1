@@ -130,7 +130,10 @@ function Restore-MSBuildConfig {
 function Restore-AspireStudy {
     try { Restore-AspirePaths }
     finally {
-        try { Restore-MSBuildConfig }
-        finally { Restore-CompilerServer }
+        try { Stop-AspireShards }
+        finally {
+            try { Restore-MSBuildConfig }
+            finally { Restore-CompilerServer }
+        }
     }
 }

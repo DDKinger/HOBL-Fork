@@ -1,0 +1,12 @@
+<Project>
+  <!-- Redirect only existing ILLink analyzers in the compiler inputs. Never overwrite NuGet's package files. -->
+  <Target Name="HoblSelectILLink" BeforeTargets="CoreCompile" Condition="'$(NET_ASPIRE_ILLINK_DIR)' != ''">
+    <ItemGroup>
+      <_HoblILLink Include="@(Analyzer)" Condition="'%(Filename)' == 'ILLink.RoslynAnalyzer' or '%(Filename)' == 'ILLink.CodeFixProvider'" />
+      <Analyzer Remove="@(_HoblILLink)" />
+      <Analyzer Include="@(_HoblILLink->'$(NET_ASPIRE_ILLINK_DIR)\%(Filename)%(Extension)')" />
+    </ItemGroup>
+    <Message Importance="high" Condition="'$(MSBuildProjectName)' == 'Aspire.Npgsql' and '@(_HoblILLink)' != ''"
+             Text="HOBL ILLink $(TargetFramework): @(_HoblILLink->'$(NET_ASPIRE_ILLINK_DIR)\%(Filename)%(Extension)', ';')" />
+  </Target>
+</Project>

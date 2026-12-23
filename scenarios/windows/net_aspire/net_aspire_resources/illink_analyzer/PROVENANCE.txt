@@ -1,0 +1,53 @@
+ILLink Roslyn analyzer used by net_aspire:illink_analyzers=new
+==============================================================
+
+Files (copied unchanged from analyzers/dotnet/cs of the package below)
+  ILLink.RoslynAnalyzer.dll    531,792 bytes  SHA256 EEB28504B425AA435ECFB0B9486C487F9E8C38F7D7BFC730E06790797092DA6E
+  ILLink.CodeFixProvider.dll    39,720 bytes  SHA256 7FEFE2006F60DD8DF32CC5BC65F44D7B3C86FCF9BF31D428A3795EBE21B5D265
+  Assembly and file version 12.0.15.11302, informational version
+  12.0.0-alpha.1.26612.102+61ec26b1fbdc28cc6e552bd26c54b3e987c3de6c, IL only, strong-name signed (public key token
+  31bf3856ad364e35, as 11.0.0), Authenticode valid: CN=.NET, O=Microsoft Corporation (Microsoft Code Signing PCA 2024).
+  These are the only files in the package's analyzers folder.
+
+Package
+  Microsoft.NET.ILLink.Tasks 12.0.0-alpha.1.26612.102 (official .NET 12 daily build of 2026-12-12), MIT license
+  Feed: https://pkgs.dev.azure.com/dnceng/public/_packaging/dotnet12/nuget/v3/index.json
+  .nupkg SHA256 8538941E2DD9924AB76FA6D1B2D85C881C85BB0739C8EF002CCBC8AE341D34B2, author signature
+  CN=Microsoft Corporation (dotnet nuget verify --all)
+  Built from https://github.com/dotnet/dotnet (VMR) commit 61ec26b1fbdc28cc6e552bd26c54b3e987c3de6c (nuspec <repository>),
+  whose src/source-manifest.json records dotnet/runtime commit 9cd5ee2658b471b8910e6112ab89c2aa983a9369 (main, 2026-12-09).
+
+Upstream fixes contained (dotnet/runtime main; neither was backported to release/11.0: Microsoft.NET.ILLink.Tasks
+11.0.1 on nuget.org, built from VMR d203efbcc95e6e682202de9bfe890a1bfd20a3f9 of 2026-11-19, has the old sources)
+  #134732 Avoid namespace formatting in ILLink analyzer type checks
+          merge commit 4996b8a24c9f9db96c590b50510546fe4b829145, 2026-10-08
+  #134594 ILLink: Optimize Roslyn type classification
+          merge commit 950f02baf652942923f1df6faef13be78b1404c7, 2026-11-24
+  Ancestry: GitHub compare <merge commit>...9cd5ee26 returns status "ahead", behind_by 0 and merge_base = the merge commit
+  for both (1282 and 183 commits ahead).
+  Sources: src/tools/illink/src/ILLink.RoslynAnalyzer/ITypeSymbolExtensions.cs is blob a415f2f0 in runtime 950f02ba,
+  runtime 9cd5ee26 and VMR 61ec26b1 (src/runtime/...); it was 31f5d4e0 before #134732, which is what VMR 297acf93
+  (SDK 11.0.100, Microsoft.NET.ILLink.Tasks 11.0.0) has. src/tools/illink/src/ILLink.Shared/TypeSystemProxy/
+  WellKnownType.cs is blob 74eb4c65 in all three (9b4d435f before #134732). No ILLink.RoslynAnalyzer or ILLink.Shared
+  change on main between #134594 and 9cd5ee26.
+  Other analyzer changes on main since the 11.0 branch (2026-08-16): a bug fix (#133902), refactorings (#135107,
+  #136221) and two new unsafe-code rules that are disabled by default (#136621).
+
+Compatibility with SDK 11.0.100 (Roslyn 5.12.0-1.26529.118: Microsoft.CodeAnalysis 5.12.0.0, .NET runtime 11.0.0)
+  ILLink.RoslynAnalyzer.dll references Microsoft.CodeAnalysis and Microsoft.CodeAnalysis.CSharp 5.0.0.0 (as 11.0.0 does;
+  10.0.15 references 4.14.0.0), not newer than the compiler, so no CS9057 or CS8032; System.Collections.Immutable and
+  System.Reflection.Metadata 9.0.0.0, System.Memory and System.Buffers 4.0.2.0 and netstandard 2.0, all provided by the
+  compiler's .NET 11 runtime. No other files are needed.
+  ILLink.CodeFixProvider.dll holds IDE code fixes only: the compiler reads its metadata, finds no analyzer and runs none
+  of it. It references Microsoft.CodeAnalysis.Workspaces 5.0.0.0 and ILLink.RoslynAnalyzer 12.0.15.11302, so both files
+  are replaced together.
+  Tested with SDK 11.0.100 (x64): an IsAotCompatible net10.0;net11.0 library still gets IL2026 and IL3050 from it, the
+  compiler loads ILLink.RoslynAnalyzer 12.0.15.11302 for both target frameworks, no CS8032/CS9057.
+
+Files it replaces with SDK 11.0.100
+  Microsoft.NET.ILLink.Tasks 11.0.0 (net11.0)
+    ILLink.RoslynAnalyzer.dll    11.0.15.3018  SHA256 56EA642F3B0A675B26367B78D69424480F9205D201F9E05A34BEDC19FB7F50E5
+    ILLink.CodeFixProvider.dll   11.0.15.3018  SHA256 F31AA16D8F3A843F75D540241FE37904308842EF9D43C92026C3D9A26E52809F
+  Microsoft.NET.ILLink.Tasks 10.0.15 (net10.0)
+    ILLink.RoslynAnalyzer.dll    10.0.15.3008  SHA256 43544DA53A0966E3F5F78A5D8232F742F3BB7012FEA4BDABB27D1FE7647EAA4C
+    ILLink.CodeFixProvider.dll   10.0.15.3008  SHA256 B8459F6687CBE0809CD2392CED125F0F03D7C8DD49BE05BDE4DE34018216EBFC

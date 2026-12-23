@@ -30,6 +30,9 @@ class NetAspire(core.app_scenario.Scenario):
     Params.setDefault(module, 'roslyn_log', '0',
                       desc="Capture Roslyn request logs and per-build CPU usage. Diagnostics add overhead.",
                       valOptions=['0', '1'])
+    Params.setDefault(module, 'vbcs_shards', '1', desc="Lab only: compiler servers per task.", valOptions=['1', '4'])
+    Params.setDefault(module, 'illink_analyzers', 'default', desc="Lab only: use the pinned ILLink analyzer pair.",
+                      valOptions=['default', 'new'])
     Params.setDefault(module, 'defender_exclusion', '0',
                       desc="Lab only: temporarily exclude the Aspire, NuGet and dotnet directories.",
                       valOptions=['0', '1'])
@@ -39,7 +42,7 @@ class NetAspire(core.app_scenario.Scenario):
 
     def _recover_roslyn(self):
         if any(self._check_remote_file_exists(f"net_aspire_{name}.pending")
-               for name in ('roslyn', 'paths', 'msbuild')):
+               for name in ('roslyn', 'paths', 'msbuild', 'shards')):
             self._call(["pwsh", f"{self.target}\\net_aspire_roslyn.ps1 -Variant Recover"])
 
 
@@ -68,6 +71,14 @@ class NetAspire(core.app_scenario.Scenario):
                 self.fail(f"net_aspire:{option} must be 0 or 1")
             if value == '1':
                 self.experiment_args += f" {switch}"
+        shards = Params.get(self.module, 'vbcs_shards')
+        analyzers = Params.get(self.module, 'illink_analyzers')
+        if shards not in ('1', '4') or analyzers not in ('default', 'new'):
+            self.fail("Invalid compiler shard count or analyzer selection")
+        if shards == '4':
+            self.experiment_args += " -FourShards"
+        if analyzers == 'new':
+            self.experiment_args += " -NewILLink"
         payloads = {'A': None, 'B': 'VBCSCompiler.dll', 'C': 'roslyn-main.zip'}
         if self.roslyn not in payloads:
             self.fail("net_aspire:roslyn_variant must be A, B or C")
@@ -80,6 +91,9 @@ class NetAspire(core.app_scenario.Scenario):
         logging.info(f"Uploading test files to {self.target}")
         self._upload(f"scenarios\\windows\\{self.module}\\{self.resources}", self.dut_exec_path)
         self._recover_roslyn()
+        if self._check_remote_file_exists("ppm_core_parking_epp_sched.pending"):
+            self._call(["powershell.exe", f'-NoProfile -ExecutionPolicy Bypass -File '
+                       f'"{self.dut_exec_path}\\ppm_core_parking_epp_sched.ps1" -Action Restore'])
         if payloads[self.roslyn]:
             payload = self.resolve(os.path.join('downloads', self.module, payloads[self.roslyn]))
             self._upload(str(payload), self.target, check_modified=False)
