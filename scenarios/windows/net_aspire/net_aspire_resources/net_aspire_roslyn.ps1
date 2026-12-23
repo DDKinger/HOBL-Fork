@@ -6,6 +6,7 @@ param(
     [ValidateRange(1, 2147483647)][int]$Loops = 1,
     [string]$StartTime = (Get-Date).ToString('o'),
     [switch]$Binlog,
+    [switch]$RoslynLog,
     [switch]$DefenderExclusion,
     [switch]$MSBuildWindowsThreadPool,
     [string]$WorkloadDrive = ""
@@ -138,6 +139,15 @@ try {
     if ($LASTEXITCODE -or $version -ne '11.0.100') { throw " ERROR - Expected .NET SDK 11.0.100, found $version." }
     $original = Get-Hash $stock
     if ($original -notin $stockHashes) { throw " ERROR - Unexpected SDK compiler server: $stock" }
+    if ($RoslynLog) {
+        if ($Variant -eq 'C') { throw ' ERROR - Request logging requires the stock or server-only toolchain.' }
+        $logDir = "$scriptDrive\hobl_data\roslynlog"
+        if ((Test-Path -LiteralPath $logDir) -and (Get-ChildItem -LiteralPath $logDir -Force)) {
+            throw " ERROR - Refusing to mix existing logs in $logDir."
+        }
+        New-Item -ItemType Directory -Path $logDir -Force | Out-Null
+        Stop-AspireMSBuild
+    }
     if ($MSBuildWindowsThreadPool) { Enable-MSBuildWindowsPool }
     if ($Variant -eq 'B') {
         $server = $stock
@@ -154,12 +164,18 @@ try {
     }
     if ((Get-Hash $server) -ne $expected) { throw " ERROR - Wrong compiler server: $server" }
     Write-Host "-- Roslyn $Variant server: $server SHA256=$expected"
+    if ($RoslynLog) {
+        # Both the MSBuild clients and the compiler server take this setting at startup.
+        $env:RoslynCommandLineLogFile = $logDir
+        Write-Host "-- RoslynCommandLineLogFile=$logDir"
+    }
     $lastCpu = 0
     foreach ($round in 1..$Loops) {
         Write-Host "-- Running loop $round"
+        $diagnosticLoop = if ($RoslynLog) { $round } else { 0 }
         try {
             if ($DefenderExclusion) { Add-AspirePaths }
-            & "$PSScriptRoot\net_aspire_run.ps1" -startTime $StartTime -binlog:$Binlog -WorkloadDrive $WorkloadDrive
+            & "$PSScriptRoot\net_aspire_run.ps1" -startTime $StartTime -binlog:$Binlog -WorkloadDrive $WorkloadDrive -DiagnosticLoop $diagnosticLoop
             if ($LASTEXITCODE) { throw " ERROR - Aspire run failed at loop $round." }
         } finally {
             if ($DefenderExclusion) { Restore-AspirePaths }
@@ -179,6 +195,9 @@ try {
         })
         if ($processes.Count -ne 1) { throw " ERROR - Expected one compiler server for $server." }
         $proc = Get-Process -Id $processes[0].ProcessId
+        if ($RoslynLog -and !(Test-Path -LiteralPath "$logDir\server.$($proc.Id).log")) {
+            throw " ERROR - Missing Roslyn server log for PID $($proc.Id)."
+        }
         $cpu = $proc.CPU
         if ($cpu -le $lastCpu) { throw " ERROR - No compiler server activity at loop $round." }
         Write-Host "-- Roslyn $Variant PID=$($proc.Id) CPU seconds=$([math]::Round($cpu - $lastCpu, 2))"
@@ -186,8 +205,17 @@ try {
     }
 } finally {
     try {
-        if ($acquired) { Restore-AspireStudy }
-        if ($acquired -and $Variant -eq 'C' -and $server) { Stop-CompilerServer $server }
+        try {
+            if ($acquired -and $RoslynLog -and $logDir -and $env:RoslynCommandLineLogFile -eq $logDir) {
+                Remove-Item Env:RoslynCommandLineLogFile
+                # Release open log files before HOBL uploads the task directory.
+                if ($Variant -eq 'A') { Stop-CompilerServer $server }
+                Stop-AspireMSBuild
+            }
+        } finally {
+            if ($acquired) { Restore-AspireStudy }
+            if ($acquired -and $Variant -eq 'C' -and $server) { Stop-CompilerServer $server }
+        }
     } finally {
         if ($acquired) { $lock.ReleaseMutex() }
         $lock.Dispose()

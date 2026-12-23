@@ -5,6 +5,7 @@ param(
     [string]$logFile = "",
     [string]$startTime = (Get-Date).ToString("o"),
     [switch]$binlog,
+    [ValidateRange(0, 2147483647)][int]$DiagnosticLoop = 0,
     [string]$WorkloadDrive = ""
 )
 
@@ -195,14 +196,33 @@ if ($binlog) {
 }
 
 "-- Build command: dotnet $($buildArgs -join ' ')" | log
+if ($DiagnosticLoop) {
+    . "$PSScriptRoot\net_aspire_diagnostics.ps1"
+    $account = Start-AspireCpuAccount $dotnetCmd.Source $DiagnosticLoop
+}
 "-- net_aspire build started" | log
 Write-RunPhaseMarker "phase.run_prep.end"
 Write-RunPhaseMarker "phase.run_build.start"
 
-$buildDuration = Measure-Command {
-    dotnet @buildArgs > "$logDir\net_aspire_build.log" 2>&1
+try {
+    if ($DiagnosticLoop) { $begin = [DateTimeOffset]::UtcNow }
+    $buildDuration = Measure-Command {
+        dotnet @buildArgs > "$logDir\net_aspire_build.log" 2>&1
+    }
+    $buildExit = $LASTEXITCODE
+} finally {
+    if ($DiagnosticLoop) {
+        $end = [DateTimeOffset]::UtcNow
+        Stop-AspireCpuAccount $account
+    }
 }
-check($lastexitcode)
+check($buildExit)
+if ($DiagnosticLoop) {
+    $kind = if ($DiagnosticLoop -eq 1) { 'warmup' } else { 'measure' }
+    @{ name='aspire'; kind=$kind; n=$DiagnosticLoop; start=$begin.ToString('o'); end=$end.ToString('o')
+       secs=$buildDuration.TotalSeconds } | ConvertTo-Json -Compress |
+        Add-Content -LiteralPath "$env:RoslynCommandLineLogFile\markers.ndjson" -Encoding utf8
+}
 
 $buildTime = [math]::Round($buildDuration.TotalSeconds, 2)
 "-- net_aspire build completed in ${buildTime}s" | log

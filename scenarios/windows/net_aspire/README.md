@@ -71,6 +71,15 @@ Check `workload_drive`, `workload_filesystem`, `workload_devdrive` and `workload
 CSV, plus the volume, `fsutil devdrv query` and effective path lines in `hobl.log`. Keep the same
 power mode and `binlog=0` on both volumes. Compare the per-loop `.trace` values within a boot.
 
+## Roslyn request diagnostics
+
+Set `net_aspire:roslyn_log=1` with variant A or B for a diagnostic run. The wrapper starts fresh
+clients and a single compiler server per task, then reuses them across loops. `roslynlog` contains
+the timestamped client/server logs and `markers.ndjson` (loop 1 is warm-up); `cpu_account` contains
+the per-build CPU samples. Measure request-read latency from the client's pipe connection to the
+server's `Received request`, matching by request ID and build window. Do not mix diagnostic build
+times with the normal timing study. The CPU sampler is the same tool as in commit `9d2370d`.
+
 ## Notes
 
 - On ARM64, HOBL points `DOTNET_INSTALL_DIR` at the system dotnet to avoid pulling an

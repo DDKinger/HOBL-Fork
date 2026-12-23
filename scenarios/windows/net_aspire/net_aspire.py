@@ -27,6 +27,9 @@ class NetAspire(core.app_scenario.Scenario):
     Params.setDefault(module, 'roslyn_variant', 'A',
                       desc="A: stock SDK; B: replace only VBCSCompiler.dll; C: isolated Roslyn main toolset.",
                       valOptions=['A', 'B', 'C'])
+    Params.setDefault(module, 'roslyn_log', '0',
+                      desc="Capture Roslyn request logs and per-build CPU usage. Diagnostics add overhead.",
+                      valOptions=['0', '1'])
     Params.setDefault(module, 'defender_exclusion', '0',
                       desc="Lab only: temporarily exclude the Aspire, NuGet and dotnet directories.",
                       valOptions=['0', '1'])
@@ -58,6 +61,7 @@ class NetAspire(core.app_scenario.Scenario):
         self.roslyn = Params.get(self.module, 'roslyn_variant')
         self.experiment_args = ""
         for option, switch in [('defender_exclusion', '-DefenderExclusion'),
+                               ('roslyn_log', '-RoslynLog'),
                                ('msbuild_windows_threadpool', '-MSBuildWindowsThreadPool')]:
             value = Params.get(self.module, option)
             if value not in ('0', '1'):
