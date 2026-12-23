@@ -7,6 +7,7 @@
 
 import logging
 import os
+import re
 import core.app_scenario
 from core.parameters import Params
 from datetime import datetime
@@ -21,6 +22,8 @@ class NetAspire(core.app_scenario.Scenario):
     # Set default parameters
     Params.setDefault(module, 'loops', '4')
     Params.setDefault(module, 'binlog', '0', desc="Collect an MSBuild binary log for each build (adds overhead).", valOptions=['0', '1'])
+    Params.setDefault(module, 'workload_drive', '',
+                      desc="Lab only: explicit OS drive (NTFS control) or ReFS drive for source, packages and TEMP. Empty keeps the default layout.")
     Params.setDefault(module, 'roslyn_variant', 'A',
                       desc="A: stock SDK; B: replace only VBCSCompiler.dll; C: isolated Roslyn main toolset.",
                       valOptions=['A', 'B', 'C'])
@@ -42,6 +45,16 @@ class NetAspire(core.app_scenario.Scenario):
         self.platform = Params.get('global', 'platform')
         self.loops = Params.get(self.module, 'loops')
         self.binlog = Params.get(self.module, 'binlog') == '1'
+        drive = Params.get(self.module, 'workload_drive')
+        self.drive_arg = ""
+        prep_suffix = self.prep_version
+        if drive:
+            if not re.fullmatch(r'[A-Za-z](?::\\?)?', drive):
+                self._assert("net_aspire:workload_drive must be a local drive letter, e.g. D:")
+            drive = drive[0].upper() + ':'
+            self.drive_arg = f" -WorkloadDrive {drive}"
+            prep_suffix += f"_drive_{drive[0]}"
+            logging.info("Aspire workload drive %s, prep marker %s%s", drive, self.module, prep_suffix)
         self.roslyn = Params.get(self.module, 'roslyn_variant')
         self.experiment_args = ""
         for option, switch in [('defender_exclusion', '-DefenderExclusion'),
@@ -68,16 +81,16 @@ class NetAspire(core.app_scenario.Scenario):
             self._upload(str(payload), self.target, check_modified=False)
 
         # Test if already set up
-        if self.checkPrepStatus([self.module + self.prep_version]):
+        if self.checkPrepStatus([self.module + prep_suffix]):
             logging.info("Preparing for first use.")
 
             # Excute prep script
             logging.info("Executing prep, this make take 10-15 minutes...")
             try:
-                self._call(["pwsh", f"{self.target}\\{self.module}_prep.ps1"])
+                self._call(["pwsh", f"{self.target}\\{self.module}_prep.ps1{self.drive_arg}"])
             finally:
                 self._copy_data_from_remote(self.result_dir)
-            self.createPrepStatusControlFile(self.prep_version)
+            self.createPrepStatusControlFile(prep_suffix)
 
         # Call base class setUp() to dump config, call tool callbacks, and start measurment
         core.app_scenario.Scenario.setUp(self)
@@ -85,7 +98,7 @@ class NetAspire(core.app_scenario.Scenario):
 
     def runTest(self):
         start_time = datetime.now().astimezone().isoformat()
-        run_args = " -binlog" if self.binlog else ""
+        run_args = self.drive_arg + (" -binlog" if self.binlog else "")
         if self.roslyn != 'A' or self.experiment_args:
             loops = int(self.loops)
             logging.info("Running Roslyn variant %s, %d builds", self.roslyn, loops)
@@ -106,7 +119,7 @@ class NetAspire(core.app_scenario.Scenario):
         core.app_scenario.Scenario.tearDown(self)
 
         logging.info("Executing teardown script.")
-        self._call(["pwsh", f"{self.target}\\{self.module}_teardown.ps1"])
+        self._call(["pwsh", f"{self.target}\\{self.module}_teardown.ps1{self.drive_arg}"])
 
 
     def kill(self):

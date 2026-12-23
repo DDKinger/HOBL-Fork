@@ -54,6 +54,23 @@ block, including on build failure. If the process is forcibly interrupted, run
 and the next setup also check for a pending recovery. Do not remove the backup or
 the `net_aspire_roslyn.pending` marker manually.
 
+## Lab-only drive comparison (Windows)
+
+Use the existing `net_aspire10` DUT setup and a local fixed volume. Set `net_aspire:workload_drive=D:`
+for ReFS and explicitly select the OS drive for the matched NTFS control. Empty keeps the original
+checkout and user caches. No volume is provisioned or trusted by the scenario. Allow at least
+20 GiB free for prep and 5 GiB for subsequent builds.
+
+Each explicit volume gets `\hobl_workloads\net_aspire\aspire` (including `artifacts`) and separate
+`cache\nuget-packages`, `cache\nuget-http-cache` and `cache\tmp` directories. SDK, runtime, user
+configuration, plugin cache, browsers, HOBL scripts and results stay in their original locations.
+Prep clones from the default checkout without hard links. After reformatting a volume, remove only
+its `net_aspire10_drive_<letter>` prep marker and re-prep. Do not reuse an unrelated checkout.
+
+Check `workload_drive`, `workload_filesystem`, `workload_devdrive` and `workload_disk` in the results
+CSV, plus the volume, `fsutil devdrv query` and effective path lines in `hobl.log`. Keep the same
+power mode and `binlog=0` on both volumes. Compare the per-loop `.trace` values within a boot.
+
 ## Notes
 
 - On ARM64, HOBL points `DOTNET_INSTALL_DIR` at the system dotnet to avoid pulling an

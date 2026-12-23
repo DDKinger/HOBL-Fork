@@ -16,7 +16,14 @@ function Get-DefenderPaths {
 function Restore-AspirePaths {
     if (!(Test-Path -LiteralPath $pathsPending)) { return }
     $added = @(Get-Content -LiteralPath $pathsPending)
+    # Recovery can run before the next task selects its volume, even if that volume is missing.
     $allowed = @("$scriptDrive\aspire", (Join-Path $env:USERPROFILE '.nuget\packages'), (Split-Path $dotnet))
+    foreach ($entry in $added) {
+        if ($entry -match '^([A-Za-z]:)\\hobl_workloads\\net_aspire\\') {
+            $previous = Get-AspireLayout $Matches[1]
+            $allowed += $previous.Source, $previous.Packages
+        }
+    }
     if (!$added.Count -or ($added | Where-Object { $_ -notin $allowed })) {
         throw " ERROR - Unexpected paths in $pathsPending. Check the study's recovery state."
     }
@@ -39,10 +46,10 @@ function Add-AspirePaths {
         throw " ERROR - Cannot resolve NuGet packages: $nuget"
     }
     $path = [IO.Path]::GetFullPath($Matches[1]).TrimEnd('\')
-    if ($path -ne (Join-Path $env:USERPROFILE '.nuget\packages')) {
+    if ($path -ne $layout.Packages) {
         throw " ERROR - Unexpected NuGet path for this study: $path"
     }
-    $paths = @("$scriptDrive\aspire", $path, (Split-Path $dotnet))
+    $paths = @($layout.Source, $path, (Split-Path $dotnet))
     foreach ($dir in $paths) {
         if (!(Test-Path -LiteralPath $dir -PathType Container) -or (Get-Item -LiteralPath $dir).LinkType) {
             throw " ERROR - Missing or redirected workload directory: $dir"

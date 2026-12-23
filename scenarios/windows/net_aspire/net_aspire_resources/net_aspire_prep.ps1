@@ -2,7 +2,8 @@
 # Licensed under the MIT license. See LICENSE file in the project root for full license information.
 
 param(
-    [string]$logFile = ""
+    [string]$logFile = "",
+    [string]$WorkloadDrive = ""
 )
 
 $scriptDrive = Split-Path -Qualifier $PSScriptRoot
@@ -20,7 +21,7 @@ if (-not $logFile) { $logFile = "$scriptDrive\hobl_data\net_aspire_prep.log" }
 # builds from installing Playwright browsers after compiling the test projects, which adds build
 # time and a network download to every timed build; macOS and Linux already skip this step.
 # No release tag contains it yet. Switch to a release tag once one includes this change.
-$aspireCommit = "23127cfd3d0233fb92c258e9cbbb441d6fa00364"
+. "$PSScriptRoot\net_aspire_workload.ps1"
 $dotnetSdkVersion = "11.0.100"
 
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
@@ -119,6 +120,8 @@ function checkSetLocation {
 }
 
 Set-Content -Path $logFile -encoding utf8 "-- net_aspire prep started ($logSuffix version)"
+$layout = Initialize-AspireWorkload $WorkloadDrive -Prep
+$aspireDir = $layout.Source
 
 # -------------------------------------------------------------------
 # Install .NET SDK
@@ -126,32 +129,37 @@ Set-Content -Path $logFile -encoding utf8 "-- net_aspire prep started ($logSuffi
 # --- Remove the msstore source before any winget install so a broken pinned
 # certificate on that source cannot fail the command (winget 0x8a15005e /
 # -1978335138) behind an SSL-inspecting proxy. All needed packages are on 'winget'. ---
-try {
-    if ((winget source list 2>$null) -match "msstore") {
-        "Removing msstore winget source to avoid pinned-certificate failures (0x8a15005e)" | log
-        winget source remove msstore 2>&1 | log
+if (!$WorkloadDrive) {
+    try {
+        if ((winget source list 2>$null) -match "msstore") {
+            "Removing msstore winget source to avoid pinned-certificate failures (0x8a15005e)" | log
+            winget source remove msstore 2>&1 | log
+        }
+    } catch {
+        "Could not remove msstore source (continuing): $($_.Exception.Message)" | log
     }
-} catch {
-    "Could not remove msstore source (continuing): $($_.Exception.Message)" | log
+
+    "-- Installing .NET SDK $dotnetSdkVersion - same version that's in Aspire $aspireCommit global.json" | log
+    winget install --id Microsoft.DotNet.SDK.11 --source winget --version $dotnetSdkVersion --accept-source-agreements --accept-package-agreements
+    checkWinget($lastexitcode)
+    $Env:Path = [System.Environment]::GetEnvironmentVariable("Path", "Machine") + ";" + [System.Environment]::GetEnvironmentVariable("Path", "User")
+
+    "-- Installing .NET 10.0 SDK" | log
+    winget install --id Microsoft.DotNet.SDK.10 --source winget --accept-source-agreements --accept-package-agreements
+    checkWinget($lastexitcode)
 }
-
-"-- Installing .NET SDK $dotnetSdkVersion - same version that's in Aspire $aspireCommit global.json" | log
-winget install --id Microsoft.DotNet.SDK.11 --source winget --version $dotnetSdkVersion --accept-source-agreements --accept-package-agreements
-checkWinget($lastexitcode)
-$Env:Path = [System.Environment]::GetEnvironmentVariable("Path", "Machine") + ";" + [System.Environment]::GetEnvironmentVariable("Path", "User")
-
-# -------------------------------------------------------------------
-# Install .NET 10.0 SDK (provides the net10.0 runtimes Aspire also targets)
-# -------------------------------------------------------------------
-"-- Installing .NET 10.0 SDK" | log
-winget install --id Microsoft.DotNet.SDK.10 --source winget --accept-source-agreements --accept-package-agreements
-checkWinget($lastexitcode)
 $Env:Path = [System.Environment]::GetEnvironmentVariable("Path", "Machine") + ";" + [System.Environment]::GetEnvironmentVariable("Path", "User")
 
 "-- Verifying dotnet installation" | log
 $dotnetExe = Get-Command dotnet -ErrorAction SilentlyContinue
 if ($dotnetExe) {
     "Found dotnet at: $($dotnetExe.Source)" | log
+    $dotnetDir = Split-Path $dotnetExe.Source
+    if ($WorkloadDrive -and ((Split-Path -Qualifier $dotnetDir) -ne $env:SystemDrive -or
+        !(Test-Path -LiteralPath "$dotnetDir\sdk\$dotnetSdkVersion\dotnet.dll") -or
+        !(Test-Path -Path "$dotnetDir\shared\Microsoft.NETCore.App\10.*"))) {
+        throw " ERROR - Prepare the system .NET SDK $dotnetSdkVersion and .NET 10 before the drive comparison."
+    }
     dotnet --version 2>&1 | log
 } else {
     " ERROR - dotnet not found on PATH after installation" | log
@@ -175,9 +183,11 @@ if ($isARM64) {
 # -------------------------------------------------------------------
 # Install Git
 # -------------------------------------------------------------------
-"-- Installing git" | log
-winget install --id Git.Git --source winget --accept-source-agreements --accept-package-agreements
-checkWinget($lastexitcode)
+if (!$WorkloadDrive) {
+    "-- Installing git" | log
+    winget install --id Git.Git --source winget --accept-source-agreements --accept-package-agreements
+    checkWinget($lastexitcode)
+}
 $Env:Path = [System.Environment]::GetEnvironmentVariable("Path", "Machine") + ";" + [System.Environment]::GetEnvironmentVariable("Path", "User")
 
 "-- Verifying git installation" | log
@@ -188,20 +198,37 @@ check($lastexitcode)
 # Clone and checkout Aspire repo
 # -------------------------------------------------------------------
 "-- Cloning dotnet/aspire repository" | log
-Set-Location $scriptDrive\
-git clone https://github.com/dotnet/aspire.git
-checkGitClone $lastexitcode "$scriptDrive\aspire"
+if ($WorkloadDrive) {
+    # Use the same source objects as the original study, but never share writable files or hard links.
+    if (!(Test-Path -LiteralPath "$aspireDir\.git")) {
+        if (!(Test-Path -LiteralPath "$scriptDrive\aspire\.git")) {
+            throw " ERROR - Run default net_aspire prep first; missing $scriptDrive\aspire\.git"
+        }
+        git clone --no-hardlinks --no-checkout -c core.longpaths=true "$scriptDrive\aspire" $aspireDir
+        check($lastexitcode)
+        git -C $aspireDir remote set-url origin https://github.com/dotnet/aspire.git
+        check($lastexitcode)
+    }
+} else {
+    Set-Location $scriptDrive\
+    git clone https://github.com/dotnet/aspire.git
+    checkGitClone $lastexitcode $aspireDir
+}
 
 "-- Checking out commit $aspireCommit (microsoft/aspire#22815)" | log
-checkSetLocation "$scriptDrive\aspire"
+checkSetLocation $aspireDir
 git checkout $aspireCommit
 check($lastexitcode)
+if ($WorkloadDrive) {
+    $activeSdk = dotnet --version
+    if ($LASTEXITCODE -or $activeSdk -ne $dotnetSdkVersion) { throw " ERROR - Unexpected SDK: $activeSdk" }
+}
 
 # -------------------------------------------------------------------
 # ARM64 workaround: remove incompatible .NET Core 2.0.9 runtime
 # -------------------------------------------------------------------
-if ($isARM64) {
-    $net20RuntimePath = "C:\Program Files\dotnet\shared\Microsoft.NETCore.App\2.0.9"
+if ($isARM64 -and !$WorkloadDrive) {
+    $net20RuntimePath = "$dotnetDir\shared\Microsoft.NETCore.App\2.0.9"
     if (Test-Path $net20RuntimePath) {
         # Workaround: .NET Core 2.0.9 runtime does not have ARM64 Windows binaries (EOL Oct 2018).
         # The Azure Functions ExtensionsMetadataGenerator v4.0.1 targets netcoreapp2.0 and fails
@@ -223,7 +250,7 @@ if ($isARM64) {
 # native binaries on ARM64 hosts, causing hostpolicy.dll load failures (0x800700C1).
 # Setting DOTNET_INSTALL_DIR to the system SDK tells the Arcade bootstrap to skip
 # installing its own SDK, and using 'dotnet' directly bypasses build.cmd entirely.
-$env:DOTNET_INSTALL_DIR = "C:\Program Files\dotnet"
+$env:DOTNET_INSTALL_DIR = $dotnetDir
 "-- Set DOTNET_INSTALL_DIR=$($env:DOTNET_INSTALL_DIR) to use system SDK" | log
 
 # -------------------------------------------------------------------
@@ -252,6 +279,10 @@ check($lastexitcode)
 dotnet build Aspire.slnx --no-incremental /p:UpdateConfigurationSchema=true
 check($lastexitcode)
 "   ConfigurationSchema regeneration completed" | log
+if ($WorkloadDrive) {
+    dotnet build-server shutdown 2>&1 | log
+    check($lastexitcode)
+}
 
 "-- net_aspire prep completed ($logSuffix version)" | log
 Exit 0

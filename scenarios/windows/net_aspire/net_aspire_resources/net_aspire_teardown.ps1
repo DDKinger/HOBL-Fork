@@ -2,7 +2,8 @@
 # Licensed under the MIT license. See LICENSE file in the project root for full license information.
 
 param(
-    [string]$logFile = ""
+    [string]$logFile = "",
+    [string]$WorkloadDrive = ""
 )
 
 $scriptDrive = Split-Path -Qualifier $PSScriptRoot
@@ -14,8 +15,8 @@ if (-not $logFile) { $logFile = "$scriptDrive\hobl_data\net_aspire_teardown.log"
 # is visible to this session. The HOBL RPC service started before prep ran, so the inherited
 # PATH is stale and does not include C:\Program Files\dotnet without this refresh.
 $env:Path = [System.Environment]::GetEnvironmentVariable("Path", "Machine") + ";" + [System.Environment]::GetEnvironmentVariable("Path", "User")
-$dotnetDir = "C:\Program Files\dotnet"
-if ((Test-Path "$dotnetDir\dotnet.exe") -and (";$env:Path;" -notlike "*;$dotnetDir;*")) {
+$dotnetDir = Join-Path $env:ProgramFiles 'dotnet'
+if (!(Get-Command dotnet.exe -CommandType Application -ErrorAction SilentlyContinue) -and (Test-Path "$dotnetDir\dotnet.exe")) {
     $env:Path = "$dotnetDir;$env:Path"
 }
 
@@ -49,6 +50,23 @@ function log {
 }
 
 Set-Content -Path $logFile -encoding utf8 "-- net_aspire teardown started ($logSuffix version)"
+
+if ($WorkloadDrive) {
+    . "$PSScriptRoot\net_aspire_workload.ps1"
+    try {
+        $layout = Initialize-AspireWorkload $WorkloadDrive -Teardown
+        Set-Location -LiteralPath $layout.Source -ErrorAction Stop
+        $env:DOTNET_INSTALL_DIR = Split-Path (Get-Command dotnet.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+        "-- Cleaning $($layout.Source)" | log
+        dotnet clean Aspire.slnx >> $logFile 2>&1
+        if ($LASTEXITCODE) { throw " ERROR - dotnet clean failed: $LASTEXITCODE" }
+    } finally {
+        dotnet build-server shutdown 2>&1 | log
+        if ($LASTEXITCODE) { throw " ERROR - Build server shutdown failed: $LASTEXITCODE" }
+    }
+    "-- net_aspire teardown completed ($logSuffix version)" | log
+    exit 0
+}
 
 if (Test-Path "$scriptDrive\aspire") {
     "-- Cleaning Aspire build artifacts" | log

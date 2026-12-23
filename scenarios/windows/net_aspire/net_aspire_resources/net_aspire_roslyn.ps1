@@ -7,7 +7,8 @@ param(
     [string]$StartTime = (Get-Date).ToString('o'),
     [switch]$Binlog,
     [switch]$DefenderExclusion,
-    [switch]$MSBuildWindowsThreadPool
+    [switch]$MSBuildWindowsThreadPool,
+    [string]$WorkloadDrive = ""
 )
 
 $ErrorActionPreference = 'Stop'
@@ -116,6 +117,7 @@ $bin = Join-Path (Split-Path $dotnet) 'sdk\11.0.100\Roslyn\bincore'
 $stock = Join-Path $bin 'VBCSCompiler.dll'
 $backup = "$stock.hobl-original"
 Write-Host "-- Roslyn variant $Variant, dotnet: $dotnet"
+. "$PSScriptRoot\net_aspire_workload.ps1"
 . "$PSScriptRoot\net_aspire_conditions.ps1"
 
 $lock = [Threading.Mutex]::new($false, 'Global\HOBL_net_aspire_roslyn')
@@ -125,9 +127,10 @@ try {
     if (!$acquired) { throw ' ERROR - Another Roslyn experiment is running.' }
     Restore-AspireStudy
     if ($Variant -eq 'Recover') { return }
-    Set-Location -LiteralPath "$scriptDrive\aspire"
+    $layout = Initialize-AspireWorkload $WorkloadDrive
+    Set-Location -LiteralPath $layout.Source
     $revision = git rev-parse HEAD
-    if ($LASTEXITCODE -or $revision -ne '23127cfd3d0233fb92c258e9cbbb441d6fa00364') {
+    if ($LASTEXITCODE -or $revision -ne $aspireCommit) {
         throw " ERROR - Unexpected Aspire checkout: $revision"
     }
     Write-Host "-- Aspire commit: $revision"
@@ -156,7 +159,7 @@ try {
         Write-Host "-- Running loop $round"
         try {
             if ($DefenderExclusion) { Add-AspirePaths }
-            & "$PSScriptRoot\net_aspire_run.ps1" -startTime $StartTime -binlog:$Binlog
+            & "$PSScriptRoot\net_aspire_run.ps1" -startTime $StartTime -binlog:$Binlog -WorkloadDrive $WorkloadDrive
             if ($LASTEXITCODE) { throw " ERROR - Aspire run failed at loop $round." }
         } finally {
             if ($DefenderExclusion) { Restore-AspirePaths }

@@ -4,7 +4,8 @@
 param(
     [string]$logFile = "",
     [string]$startTime = (Get-Date).ToString("o"),
-    [switch]$binlog
+    [switch]$binlog,
+    [string]$WorkloadDrive = ""
 )
 
 # Require PowerShell > 7
@@ -59,8 +60,8 @@ $env:Path = [System.Environment]::GetEnvironmentVariable("Path", "Machine") + ";
 
 # Fallback: ensure the default dotnet install directory is on PATH even if the env var
 # was not updated (e.g. dotnet installed by a non-winget installer that did not update PATH).
-$dotnetDir = "C:\Program Files\dotnet"
-if ((Test-Path "$dotnetDir\dotnet.exe") -and (";$env:Path;" -notlike "*;$dotnetDir;*")) {
+$dotnetDir = Join-Path $env:ProgramFiles 'dotnet'
+if (!(Get-Command dotnet.exe -CommandType Application -ErrorAction SilentlyContinue) -and (Test-Path "$dotnetDir\dotnet.exe")) {
     $env:Path = "$dotnetDir;$env:Path"
 }
 
@@ -76,7 +77,9 @@ if (-not (Test-Path "$scriptDrive\hobl_bin")) {
 if (-not $logFile) { $logFile = "$scriptDrive\hobl_data\net_aspire_run.log" }
 $metricsFile = "$scriptDrive\hobl_data\net_aspire_results.csv"
 $traceFile = "$scriptDrive\hobl_data\net_aspire_results.trace"
-$aspireDir = "$scriptDrive\aspire"
+. "$PSScriptRoot\net_aspire_workload.ps1"
+$layout = Initialize-AspireWorkload $WorkloadDrive
+$aspireDir = $layout.Source
 
 # Ensure log directory exists
 $logDir = Split-Path $logFile -Parent
@@ -136,16 +139,28 @@ if (-not (Test-Path ".\Aspire.slnx")) {
 #
 # This must be set in every process because HOBL launches run in a separate shell
 # that doesn't inherit env vars set during prep.
-$env:DOTNET_INSTALL_DIR = "C:\Program Files\dotnet"
-"-- DOTNET_INSTALL_DIR set to '$($env:DOTNET_INSTALL_DIR)' (prevents Arcade SDK from downloading x64 runtimes)" | log
-$dotnetCmd = Get-Command dotnet -ErrorAction SilentlyContinue
+$dotnetCmd = Get-Command dotnet.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
 if (-not $dotnetCmd) {
     " ERROR - dotnet not found on PATH. Prep may not have completed, or PATH was not refreshed." | log
     " ERROR - PATH: $env:Path" | log
     Exit 1
 }
+$env:DOTNET_INSTALL_DIR = Split-Path $dotnetCmd.Source
+"-- DOTNET_INSTALL_DIR set to '$($env:DOTNET_INSTALL_DIR)' (prevents Arcade SDK from downloading x64 runtimes)" | log
 "-- dotnet on PATH: $($dotnetCmd.Source)" | log
-"-- Active SDK version: $(dotnet --version 2>&1)" | log
+$activeSdk = dotnet --version 2>&1
+"-- Active SDK version: $activeSdk" | log
+if ($WorkloadDrive) {
+    if ($LASTEXITCODE -or $activeSdk -ne '11.0.100' -or (Split-Path -Qualifier $env:DOTNET_INSTALL_DIR) -ne $env:SystemDrive) {
+        throw " ERROR - Expected system SDK 11.0.100, found $activeSdk at $env:DOTNET_INSTALL_DIR"
+    }
+    $locals = (dotnet nuget locals all --list) -join "`n"
+    if ($LASTEXITCODE -or !$locals.Contains($layout.Packages, [StringComparison]::OrdinalIgnoreCase) -or
+        !$locals.Contains($layout.Http, [StringComparison]::OrdinalIgnoreCase)) {
+        throw " ERROR - NuGet did not select the workload caches: $locals"
+    }
+    "-- NuGet locations: $locals" | log
+}
 "-- All installed SDKs:" | log
 dotnet --list-sdks 2>&1 | ForEach-Object { "   $_" | log }
 
@@ -212,6 +227,10 @@ $metricsContent = @"
 scenario_runtime,$scenarioRuntime
 build_time,$buildTime
 "@
+if ($WorkloadDrive) {
+    $metricsContent += "`nworkload_drive,$($layout.Drive)`nworkload_filesystem,$($layout.FileSystem)"
+    $metricsContent += "`nworkload_devdrive,$($layout.DevDrive)`nworkload_disk,$($layout.Disk)"
+}
 
 Set-Content -Path $metricsFile -Value $metricsContent -NoNewline
 "Metrics saved to: $metricsFile" | log
