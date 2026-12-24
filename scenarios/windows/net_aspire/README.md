@@ -89,6 +89,30 @@ inputs to the hash-checked pair described in `illink_analyzer\PROVENANCE.txt`. T
 under the selected package root; no installed NuGet package is modified. Both options require
 the stock or server-only toolchain without request logging. Use explicit workload drives.
 
+### Matched Roslyn x ILLink rows (Windows, SDK 11.0.100)
+
+On an exclusively reserved DUT, set `net_aspire:factorial=timing` and the same explicit
+`net_aspire:workload_drive` (OS drive) for **every** row, including stock. Cross
+`net_aspire:roslyn_variant=A` or `B` with `net_aspire:illink_analyzers=default` or `new`.
+Keep one server, default MSBuild pool, normal protection, no PPM tool, `roslyn_log=0` and
+`binlog=0`. Use `net_aspire:loops=11`, discard loop 1, reverse the row order within the
+same boot and repeat on a fresh boot. B needs the external server DLL described above.
+
+The wrapper stops MSBuild and the compiler server at each row boundary, not between loops.
+`net_aspire_factorial.ndjson` records the cell, process IDs and start times, server and
+analyzer hashes, and compiler diagnostics per loop. A stale or changed process set fails
+the row. Compare node counts across rows. `factorial=off` preserves ordinary routing.
+
+Repeat all four cells separately with `net_aspire:factorial=diagnostic` for load evidence.
+These builds enable `ReportAnalyzer` and detailed output; optional `binlog=1` allows
+per-project inspection. `analyzerFiles` identifies files on disk; `analyzerReports`
+counts compiler execution reports by assembly version, not paths or assembly references.
+Diagnostic rows fail on missing or unexpected versions. Compare warnings and outputs
+across cells before interpreting performance. Exclude diagnostic rows (separate
+`net_aspire_factorial_diagnostic.trace`) and all failed tasks from timing.
+
+### Power comparison
+
 For the AC-only power comparison, add the `ppm_core_parking_epp_sched` tool on top of Best
 Performance. Verify `PPM VERIFIED` and `PPM RESTORE VERIFIED` in `hobl.log`. The tool tracks
 scheme and overlay values separately, leaves unset overlay keys inherited, and keeps its

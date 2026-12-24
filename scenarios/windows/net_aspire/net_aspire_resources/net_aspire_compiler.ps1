@@ -2,6 +2,7 @@
 # Licensed under the MIT license. See LICENSE file in the project root for full license information.
 
 $shardPending = "$scriptDrive\hobl_bin\net_aspire_shards.pending"
+$previewAnalyzerHash = 'EEB28504B425AA435ECFB0B9486C487F9E8C38F7D7BFC730E06790797092DA6E'
 
 function Enable-AspireShards {
     $targets = Join-Path $PSScriptRoot 'vbcs_shards.targets'
@@ -60,7 +61,7 @@ function Enable-AspireILLink {
         throw " ERROR - Redirected ILLink directory: $dir"
     }
     $files = @{
-        'ILLink.RoslynAnalyzer.dll' = 'EEB28504B425AA435ECFB0B9486C487F9E8C38F7D7BFC730E06790797092DA6E'
+        'ILLink.RoslynAnalyzer.dll' = $previewAnalyzerHash
         'ILLink.CodeFixProvider.dll' = '7FEFE2006F60DD8DF32CC5BC65F44D7B3C86FCF9BF31D428A3795EBE21B5D265'
     }
     foreach ($name in $files.Keys) {

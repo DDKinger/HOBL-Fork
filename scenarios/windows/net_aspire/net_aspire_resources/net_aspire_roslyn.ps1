@@ -9,6 +9,7 @@ param(
     [switch]$RoslynLog,
     [switch]$FourShards,
     [switch]$NewILLink,
+    [ValidateSet('off', 'timing', 'diagnostic')][string]$Factorial = 'off',
     [switch]$DefenderExclusion,
     [switch]$MSBuildWindowsThreadPool,
     [string]$WorkloadDrive = ""
@@ -28,9 +29,23 @@ function Get-Hash($file) {
     (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash
 }
 
+function Get-CompilerServerProcesses($server) {
+    Get-CimInstance Win32_Process -Filter "Name='VBCSCompiler.exe' OR Name='dotnet.exe'" | Where-Object {
+        $_.ExecutablePath -eq [IO.Path]::ChangeExtension($server, 'exe') -or
+            ($_.Name -eq 'dotnet.exe' -and $_.CommandLine -and $_.CommandLine.Contains($server, [StringComparison]::OrdinalIgnoreCase))
+    }
+}
+
 function Stop-CompilerServer($server) {
     & $dotnet $server -shutdown
     if ($LASTEXITCODE) { throw " ERROR - Could not shut down compiler server: $server" }
+    if ($factorialActive) {
+        $deadline = (Get-Date).AddSeconds(15)
+        while (Get-CompilerServerProcesses $server) {
+            if ((Get-Date) -gt $deadline) { throw ' ERROR - Compiler server still running.' }
+            Start-Sleep -Milliseconds 250
+        }
+    }
 }
 
 function Restore-CompilerServer {
@@ -124,6 +139,7 @@ Write-Host "-- Roslyn variant $Variant, dotnet: $dotnet"
 . "$PSScriptRoot\net_aspire_conditions.ps1"
 . "$PSScriptRoot\net_aspire_compiler.ps1"
 
+$factorialActive = $false
 $lock = [Threading.Mutex]::new($false, 'Global\HOBL_net_aspire_roslyn')
 try {
     try { $acquired = $lock.WaitOne(0) }
@@ -131,6 +147,14 @@ try {
     if (!$acquired) { throw ' ERROR - Another Roslyn experiment is running.' }
     Restore-AspireStudy
     if ($Variant -eq 'Recover') { return }
+    if ($Factorial -ne 'off') {
+        . "$PSScriptRoot\net_aspire_factorial.ps1"
+        if (!$WorkloadDrive -or $WorkloadDrive -ne $env:SystemDrive -or $Variant -notin 'A', 'B' -or
+            $FourShards -or $RoslynLog -or $DefenderExclusion -or $MSBuildWindowsThreadPool -or
+            ($Binlog -and $Factorial -eq 'timing')) {
+            throw ' ERROR - Invalid factorial settings. Use the explicit OS drive, A/B and default conditions.'
+        }
+    }
     $layout = Initialize-AspireWorkload $WorkloadDrive
     Set-Location -LiteralPath $layout.Source
     $revision = git rev-parse HEAD
@@ -144,6 +168,12 @@ try {
     if ($original -notin $stockHashes) { throw " ERROR - Unexpected SDK compiler server: $stock" }
     if (($FourShards -or $NewILLink) -and ($RoslynLog -or $Variant -eq 'C')) {
         throw ' ERROR - Sharding and ILLink studies require stock or server-only Roslyn without logging.'
+    }
+    if ($Factorial -ne 'off') {
+        Assert-FactorialDefaults
+        Stop-AspireMSBuild
+        $factorialActive = $true
+        $block = @{ identity = $null }
     }
     if ($NewILLink) { Enable-AspireILLink }
     if ($FourShards) {
@@ -175,6 +205,7 @@ try {
     }
     if ((Get-Hash $server) -ne $expected) { throw " ERROR - Wrong compiler server: $server" }
     Write-Host "-- Roslyn $Variant server: $server SHA256=$expected"
+    if ($factorialActive) { $block.start = [datetime]::UtcNow }
     if ($RoslynLog) {
         # Both the MSBuild clients and the compiler server take this setting at startup.
         $env:RoslynCommandLineLogFile = $logDir
@@ -186,7 +217,8 @@ try {
         $diagnosticLoop = if ($RoslynLog) { $round } else { 0 }
         try {
             if ($DefenderExclusion) { Add-AspirePaths }
-            & "$PSScriptRoot\net_aspire_run.ps1" -startTime $StartTime -binlog:$Binlog -WorkloadDrive $WorkloadDrive -DiagnosticLoop $diagnosticLoop
+            & "$PSScriptRoot\net_aspire_run.ps1" -startTime $StartTime -binlog:$Binlog -WorkloadDrive $WorkloadDrive `
+                -DiagnosticLoop $diagnosticLoop -Factorial $Factorial
             if ($LASTEXITCODE) { throw " ERROR - Aspire run failed at loop $round." }
         } finally {
             if ($DefenderExclusion) { Restore-AspirePaths }
@@ -200,11 +232,8 @@ try {
             }
             Write-Host "-- Verified $($workers.Count) MSBuild processes started after the runtime config change."
         }
-        $processes = @(Get-CimInstance Win32_Process -Filter "Name='VBCSCompiler.exe' OR Name='dotnet.exe'" | Where-Object {
-            $_.ExecutablePath -eq [IO.Path]::ChangeExtension($server, 'exe') -or
-                ($_.Name -eq 'dotnet.exe' -and $_.CommandLine -and $_.CommandLine.Contains($server, [StringComparison]::OrdinalIgnoreCase))
-        })
-        if ($NewILLink) { Test-AspireILLink }
+        $processes = @(Get-CompilerServerProcesses $server)
+        if ($NewILLink -and !$factorialActive) { Test-AspireILLink }
         if ($FourShards) {
             Test-AspireShards $processes $shardCpu
             continue
@@ -215,6 +244,7 @@ try {
             throw " ERROR - Missing Roslyn server log for PID $($proc.Id)."
         }
         $cpu = $proc.CPU
+        if ($factorialActive) { Write-FactorialEvidence $block $proc $round }
         if ($cpu -le $lastCpu) { throw " ERROR - No compiler server activity at loop $round." }
         Write-Host "-- Roslyn $Variant PID=$($proc.Id) CPU seconds=$([math]::Round($cpu - $lastCpu, 2))"
         $lastCpu = $cpu
@@ -222,6 +252,11 @@ try {
 } finally {
     try {
         try {
+            if ($factorialActive) {
+                # B shuts down the server in Restore-CompilerServer before restoring the SDK.
+                try { Stop-AspireMSBuild }
+                finally { if ($Variant -eq 'A') { Stop-CompilerServer $stock } }
+            }
             if ($acquired -and $RoslynLog -and $logDir -and $env:RoslynCommandLineLogFile -eq $logDir) {
                 Remove-Item Env:RoslynCommandLineLogFile
                 # Release open log files before HOBL uploads the task directory.

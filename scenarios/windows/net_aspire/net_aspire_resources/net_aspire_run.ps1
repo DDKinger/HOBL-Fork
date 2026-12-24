@@ -5,6 +5,7 @@ param(
     [string]$logFile = "",
     [string]$startTime = (Get-Date).ToString("o"),
     [switch]$binlog,
+    [ValidateSet('off', 'timing', 'diagnostic')][string]$Factorial = 'off',
     [ValidateRange(0, 2147483647)][int]$DiagnosticLoop = 0,
     [string]$WorkloadDrive = ""
 )
@@ -189,6 +190,10 @@ check($lastexitcode)
 # Build phase (timed)
 # ============================================================================
 $buildArgs = @("build", "Aspire.slnx", "--no-restore")
+if ($Factorial -eq 'diagnostic') {
+    $buildArgs += '-p:ReportAnalyzer=true', '-v:d', '--tl:off'
+    $traceFile = Join-Path $logDir 'net_aspire_factorial_diagnostic.trace'
+}
 if ($binlog) {
     $binlogFile = Join-Path "$scriptDrive\hobl_data" "net_aspire_build_$(Get-Date -Format 'yyyyMMdd_HHmmss_fffffff').binlog"
     $buildArgs += "-bl:$binlogFile"
@@ -247,6 +252,7 @@ $metricsContent = @"
 scenario_runtime,$scenarioRuntime
 build_time,$buildTime
 "@
+if ($Factorial -ne 'off') { $metricsContent += "`nfactorial_mode,$Factorial" }
 if ($WorkloadDrive) {
     $metricsContent += "`nworkload_drive,$($layout.Drive)`nworkload_filesystem,$($layout.FileSystem)"
     $metricsContent += "`nworkload_devdrive,$($layout.DevDrive)`nworkload_disk,$($layout.Disk)"

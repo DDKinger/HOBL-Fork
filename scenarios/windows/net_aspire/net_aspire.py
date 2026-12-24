@@ -33,6 +33,9 @@ class NetAspire(core.app_scenario.Scenario):
     Params.setDefault(module, 'vbcs_shards', '1', desc="Lab only: compiler servers per task.", valOptions=['1', '4'])
     Params.setDefault(module, 'illink_analyzers', 'default', desc="Lab only: use the pinned ILLink analyzer pair.",
                       valOptions=['default', 'new'])
+    Params.setDefault(module, 'factorial', 'off',
+                      desc="Lab only: matched Roslyn x ILLink timing or separate compiler analyzer diagnostics.",
+                      valOptions=['off', 'timing', 'diagnostic'])
     Params.setDefault(module, 'defender_exclusion', '0',
                       desc="Lab only: temporarily exclude the Aspire, NuGet and dotnet directories.",
                       valOptions=['0', '1'])
@@ -79,6 +82,16 @@ class NetAspire(core.app_scenario.Scenario):
             self.experiment_args += " -FourShards"
         if analyzers == 'new':
             self.experiment_args += " -NewILLink"
+        self.factorial = Params.get(self.module, 'factorial')
+        if self.factorial not in ('off', 'timing', 'diagnostic'):
+            self.fail("Invalid net_aspire:factorial mode")
+        if self.factorial != 'off':
+            if (not drive or self.roslyn not in ('A', 'B') or shards != '1' or
+                    any(Params.get(self.module, key) != '0' for key in
+                        ('defender_exclusion', 'msbuild_windows_threadpool', 'roslyn_log'))):
+                self.fail("Factorial rows require an explicit OS drive, A/B, one server, default protection and pool, no request log")
+            if self.binlog and self.factorial == 'timing':
+                self.fail("Only factorial diagnostic rows can collect binlogs")
         payloads = {'A': None, 'B': 'VBCSCompiler.dll', 'C': 'roslyn-main.zip'}
         if self.roslyn not in payloads:
             self.fail("net_aspire:roslyn_variant must be A, B or C")
@@ -117,7 +130,9 @@ class NetAspire(core.app_scenario.Scenario):
     def runTest(self):
         start_time = datetime.now().astimezone().isoformat()
         run_args = self.drive_arg + (" -binlog" if self.binlog else "")
-        if self.roslyn != 'A' or self.experiment_args:
+        if self.factorial != 'off':
+            run_args += f" -Factorial {self.factorial}"
+        if self.factorial != 'off' or self.roslyn != 'A' or self.experiment_args:
             loops = int(self.loops)
             logging.info("Running Roslyn variant %s, %d builds", self.roslyn, loops)
             self._call(["pwsh", f"{self.target}\\net_aspire_roslyn.ps1 -Variant {self.roslyn} "
@@ -131,7 +146,7 @@ class NetAspire(core.app_scenario.Scenario):
 
     def tearDown(self):
         logging.info("Performing teardown.")
-        if self.roslyn == 'B' or self.experiment_args:
+        if self.factorial != 'off' or self.roslyn == 'B' or self.experiment_args:
             self._recover_roslyn()
         # Call base class tearDown() to stop measurment, copy back data from DUT, and call tool callbacks
         core.app_scenario.Scenario.tearDown(self)
