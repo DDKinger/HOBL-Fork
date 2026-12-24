@@ -10,10 +10,15 @@ const { createHash } = require('node:crypto');
 const { stripTypeScriptTypes } = require('node:module');
 const assert = require('node:assert/strict');
 
-const VALID_OPTS = new Set(['none', 'draft_a', 'step1', 'draft_a+step1', 'step2', 'draft_a+step2']);
+const VALID_OPTS = new Set([
+    'none', 'draft_a', 'step1', 'draft_a+step1',
+    'draft_a_tsgo', 'draft_a_tsgo+step1',
+    'step2', 'draft_a+step2',
+]);
 const JOURNAL = path.join('.git', 'hobl_vscode_opt.json');
 const MONACO_NEG_FILE = 'src/vs/base/common/strings.ts';
 const MONACO_NEG_SNIPPET = '\nconst __hoblMonacoNegTest: number = "hobl-expected-type-error";\n';
+const MONACO_TSBUILDINFO = 'src/tsconfig.monaco.typecheck.tsbuildinfo';
 
 const sha256 = value => createHash('sha256').update(value).digest('hex');
 const git = (...args) => execFileSync('git', args, { encoding: 'utf8', maxBuffer: 16 << 20 }).trimEnd();
@@ -481,13 +486,70 @@ async function _hoblBatchEmitDev(src: string, out: string, projectPath: string):
     return out;
 }
 
+function patchTsgoBuildInfo(src) {
+    let out = replaceExact(
+        src,
+        'export function spawnTsgo(projectPath: string, config: { taskName: string; noEmit?: boolean }, onComplete?: () => Promise<void> | void): Promise<void> {',
+        'export function spawnTsgo(projectPath: string, config: { taskName: string; noEmit?: boolean; tsBuildInfoFile?: string }, onComplete?: () => Promise<void> | void): Promise<void> {',
+        'tsgo.ts:config-tsBuildInfoFile'
+    );
+    out = replaceExact(
+        out,
+`\tif (config.noEmit) {
+\t\targs.push('--noEmit');
+\t} else {`,
+`\tif (config.noEmit) {
+\t\targs.push('--noEmit');
+\t\tif (config.tsBuildInfoFile) {
+\t\t\targs.push('--tsBuildInfoFile', config.tsBuildInfoFile);
+\t\t}
+\t} else {`,
+        'tsgo.ts:pass-tsBuildInfoFile'
+    );
+    out = replaceExact(
+        out,
+        "\t\tchild.on('exit', code => {",
+        "\t\tchild.on('close', code => {",
+        'tsgo.ts:wait-close-flush'
+    );
+    return out;
+}
+
+function patchDraftATsgo(src) {
+    let out = replaceExact(
+        src,
+        "import * as fs from 'fs';\nimport { createReporter } from './lib/reporter.ts';",
+        "import * as fs from 'fs';\nimport { createReporter } from './lib/reporter.ts';\nimport { spawnTsgo } from './lib/tsgo.ts';",
+        'gulpfile.editor.ts:import-spawnTsgo'
+    );
+    out = replaceExact(
+        out,
+        "export const monacoTypecheckTask = task.define('monaco-typecheck', createTscCompileTask(false));",
+`export const monacoTypecheckTask = task.define('monaco-typecheck', () =>
+\tspawnTsgo(path.join(root, 'src', 'tsconfig.monaco.json'), {
+\t\ttaskName: 'monaco-typecheck',
+\t\tnoEmit: true,
+\t\ttsBuildInfoFile: path.join(root, 'src', 'tsconfig.monaco.typecheck.tsbuildinfo'),
+\t})
+);`,
+        'gulpfile.editor.ts:monaco-spawnTsgo'
+    );
+    return out;
+}
+
 function getPatchSpecs(opt) {
     assert(VALID_OPTS.has(opt), `Unsupported opt value: ${opt}`);
+    const parts = new Set(opt.split('+'));
     const specs = [];
-    if (opt.includes('draft_a')) {
+    if (parts.has('draft_a')) {
         specs.push({ file: 'build/gulpfile.editor.ts', transform: patchDraftA, name: 'draft_a:gulpfile.editor.ts' });
+    } else if (parts.has('draft_a_tsgo')) {
+        specs.push(
+            { file: 'build/lib/tsgo.ts', transform: patchTsgoBuildInfo, name: 'draft_a_tsgo:tsgo.ts' },
+            { file: 'build/gulpfile.editor.ts', transform: patchDraftATsgo, name: 'draft_a_tsgo:gulpfile.editor.ts' }
+        );
     }
-    if (opt.includes('step2')) {
+    if (parts.has('step2')) {
         specs.push(
             { file: 'build/lib/tsconfigUtils.ts', transform: patchTsconfigUtils, name: 'step1:tsconfigUtils.ts' },
             { file: 'build/lib/tsb/index.ts', transform: patchTsbIndex, name: 'step1:tsb/index.ts' },
@@ -495,7 +557,7 @@ function getPatchSpecs(opt) {
             { file: 'build/lib/monaco-api.ts', transform: patchMonacoApi, name: 'step1:monaco-api.ts' },
             { file: 'build/lib/compilation.ts', transform: patchCompilationStep2, name: 'step2:compilation.ts' }
         );
-    } else if (opt.includes('step1')) {
+    } else if (parts.has('step1')) {
         specs.push(
             { file: 'build/lib/tsconfigUtils.ts', transform: patchTsconfigUtils, name: 'step1:tsconfigUtils.ts' },
             { file: 'build/lib/tsb/index.ts', transform: patchTsbIndex, name: 'step1:tsb/index.ts' },
@@ -657,7 +719,7 @@ function compareHashes(stockJsonPath, optJsonPath, diffJsonPath, opt) {
         }
     }
 
-    const strictByteExact = !opt.includes('step2');
+    const strictByteExact = !new Set(opt.split('+')).has('step2');
     const summary = {
         opt,
         strictByteExact,
@@ -691,8 +753,10 @@ function compareHashes(stockJsonPath, optJsonPath, diffJsonPath, opt) {
     }
 }
 
-function verifyMonaco(prefix) {
-    assert(!fs.existsSync(JOURNAL), 'verify_monaco expects clean checkout before applying draft_a');
+function verifyMonaco(prefix, optVariant = 'draft_a') {
+    assert(!fs.existsSync(JOURNAL), 'verify_monaco expects clean checkout before applying monaco patch');
+    const parts = new Set(String(optVariant || 'draft_a').split('+'));
+    const monacoOpt = parts.has('draft_a_tsgo') ? 'draft_a_tsgo' : 'draft_a';
     // monacoTypecheckTask is exported by build/gulpfile.editor.ts and composed into `compile`,
     // rather than registered as a standalone top-level gulp CLI task. Import and await it directly.
     const runMonacoTask = logPath => {
@@ -709,18 +773,18 @@ function verifyMonaco(prefix) {
 
     let negApplied = false;
     try {
-        apply('draft_a', '');
+        apply(monacoOpt, '');
         const pos = runMonacoTask(`${prefix}_monaco_pos.log`);
-        console.log(`verify_monaco positive exit=${pos.status}`);
-        assert.equal(pos.status, 0, `Draft A positive monaco-typecheck failed (rc=${pos.status})`);
-        assert(!/SyntaxError/i.test(pos.combined), 'Draft A positive run still hit SyntaxError');
+        console.log(`verify_monaco (${monacoOpt}) positive exit=${pos.status}`);
+        assert.equal(pos.status, 0, `${monacoOpt} positive monaco-typecheck failed (rc=${pos.status})`);
+        assert(!/SyntaxError/i.test(pos.combined), `${monacoOpt} positive run still hit SyntaxError`);
 
         fs.appendFileSync(MONACO_NEG_FILE, MONACO_NEG_SNIPPET);
         negApplied = true;
         const neg = runMonacoTask(`${prefix}_monaco_neg.log`);
-        console.log(`verify_monaco negative exit=${neg.status}`);
-        assert.notEqual(neg.status, 0, 'Draft A negative monaco-typecheck must fail non-zero on injected type error');
-        assert(/TS2322|monaco-typecheck failed/i.test(neg.combined), 'Draft A negative run missing expected diagnostic');
+        console.log(`verify_monaco (${monacoOpt}) negative exit=${neg.status}`);
+        assert.notEqual(neg.status, 0, `${monacoOpt} negative monaco-typecheck must fail non-zero on injected type error`);
+        assert(/TS2322|monaco-typecheck failed|tsgo exited with code/i.test(neg.combined), `${monacoOpt} negative run missing expected diagnostic`);
     } finally {
         if (negApplied) {
             const cur = fs.readFileSync(MONACO_NEG_FILE, 'utf8');
@@ -730,11 +794,12 @@ function verifyMonaco(prefix) {
                 git('checkout', '--', MONACO_NEG_FILE);
             }
         }
+        fs.rmSync(MONACO_TSBUILDINFO, { force: true });
         restore();
     }
     const status = git('status', '--porcelain', '--untracked-files=no');
     assert.equal(status, '', `Dirty checkout after verify_monaco: ${status}`);
-    console.log('verify_monaco passed (positive exit=0, negative non-zero propagated, checkout clean)');
+    console.log(`verify_monaco (${monacoOpt}) passed (positive exit=0, negative non-zero propagated, checkout clean)`);
 }
 
 if (require.main === module) {

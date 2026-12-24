@@ -247,6 +247,45 @@ exit "$rc"
             "if (src.includes('__hoblMonacoNegTest')) { console.error('src/vs/base/common/strings.ts(2,1): error TS2322: bad type'); process.exit(2); }\n"
             "console.log('tsc6 ok');\n"
         ))
+        put(self.src / 'node_modules/@typescript/native/package.json', '{"name":"typescript","version":"7.0.2","bin":{"tsc":"bin/tsc"}}\n')
+        put(self.src / 'node_modules/@typescript/native/bin/tsc', (
+            "const fs = require('node:fs');\n"
+            "const idx = process.argv.indexOf('--tsBuildInfoFile');\n"
+            "if (idx === -1 || !process.argv[idx + 1].endsWith('tsconfig.monaco.typecheck.tsbuildinfo')) {\n"
+            "  console.error('missing isolated tsBuildInfoFile'); process.exit(3);\n"
+            "}\n"
+            "fs.writeFileSync(process.argv[idx + 1], '{}');\n"
+            "const src = fs.readFileSync('src/vs/base/common/strings.ts', 'utf8');\n"
+            "if (src.includes('__hoblMonacoNegTest')) { console.log('src/vs/base/common/strings.ts(2,1): error TS2322: bad type'); process.exit(2); }\n"
+            "console.log('tsgo ok');\n"
+        ))
+        put(self.src / 'build/lib/tsgo.ts', (
+            "import * as cp from 'node:child_process';\n"
+            "import { createRequire } from 'node:module';\n"
+            "import * as path from 'node:path';\n"
+            "const root = path.dirname(path.dirname(import.meta.dirname));\n"
+            "const ts7TscPath = path.join(path.dirname(createRequire(import.meta.url).resolve('@typescript/native/package.json')), 'bin', 'tsc');\n"
+            "export function spawnTsgo(projectPath: string, config: { taskName: string; noEmit?: boolean }, onComplete?: () => Promise<void> | void): Promise<void> {\n"
+            "\tconst args = [ts7TscPath, '--project', projectPath, '--pretty', 'false', '--incremental'];\n"
+            "\tif (config.noEmit) {\n"
+            "\t\targs.push('--noEmit');\n"
+            "\t} else {\n"
+            "\t\targs.push('--sourceMap', '--inlineSources');\n"
+            "\t}\n"
+            "\tconst child = cp.spawn(process.execPath, args, { cwd: root, stdio: ['ignore', 'pipe', 'pipe'] });\n"
+            "\tlet out = '';\n"
+            "\tchild.stdout?.on('data', d => { out += String(d); });\n"
+            "\tchild.stderr?.on('data', d => { out += String(d); });\n"
+            "\treturn new Promise<void>((resolve, reject) => {\n"
+            "\t\tchild.on('exit', code => {\n"
+            "\t\t\tif (out.trim()) console.log(out.trim());\n"
+            "\t\t\tif (code === 0) { Promise.resolve(onComplete?.()).then(() => resolve(), reject); }\n"
+            "\t\t\telse { reject(new Error(`tsgo exited with code ${code ?? 'unknown'}`)); }\n"
+            "\t\t});\n"
+            "\t\tchild.on('error', reject);\n"
+            "\t});\n"
+            "}\n"
+        ))
         put(self.src / 'build/lib/reporter.ts', (
             "export function createReporter(_id?: string) {\n"
             "\tconst r: any = (_m: string) => {};\n"
@@ -260,6 +299,7 @@ exit "$rc"
             "import * as fs from 'fs';\n"
             "import { createReporter } from './lib/reporter.ts';\n"
             "const root = path.dirname(import.meta.dirname);\n"
+            "const task = { define: (_name: string, fn: any) => fn };\n"
             "function createTscCompileTask(watch: boolean) {\n"
             "\treturn () => {\n"
             "\t\treturn new Promise((resolve, reject) => {\n"
@@ -301,7 +341,7 @@ exit "$rc"
             "\t\t});\n"
             "\t};\n"
             "}\n"
-            "export const monacoTypecheckTask = createTscCompileTask(false);\n"
+            "export const monacoTypecheckTask = task.define('monaco-typecheck', createTscCompileTask(false));\n"
         ))
         put(self.src / 'build/lib/tsconfigUtils.ts', (
             "export function getTargetStringFromTsConfig(configFilePath: string): string {\n"
@@ -394,7 +434,7 @@ exit "$rc"
         self.fixture(False)
         self.setup_opt_sources()
         opt_js = str(self.helpers / 'opt_patches.cjs')
-        for opt in ('draft_a', 'step1', 'draft_a+step1', 'step2', 'draft_a+step2'):
+        for opt in ('draft_a', 'step1', 'draft_a+step1', 'draft_a_tsgo', 'draft_a_tsgo+step1', 'step2', 'draft_a+step2'):
             res = subprocess.run(['node', opt_js, 'apply', opt, str(self.data / opt)], cwd=self.src, text=True, capture_output=True)
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
             self.assertTrue((self.src / '.git/hobl_vscode_opt.json').exists())
@@ -482,7 +522,7 @@ exit "$rc"
         self.assertEqual(command('git', 'status', '--porcelain', '-uno', cwd=self.src), '')
         self.assertFalse((self.src / '.git/hobl_vscode_opt.json').exists())
 
-        # 2. verify_opt with draft_a+step1 (Stock vs Candidate SHA-256 + positive/negative monaco check)
+        # 2. verify_opt with draft_a+step1 (Stock vs Candidate SHA-256 + positive/negative tsc6 monaco check)
         r2 = call_runner(2, 'verify_opt', 'draft_a+step1')
         self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
         diffs = list(self.data.glob('*_2_clean_*_opt_diff.json'))
@@ -492,19 +532,30 @@ exit "$rc"
         self.assertEqual(diff_data['totalStock'], diff_data['identical'])
         self.assertEqual(command('git', 'status', '--porcelain', '-uno', cwd=self.src), '')
 
-        # 3. Compile failure while opt=step1 applied MUST still restore checkout cleanly
-        r3 = call_runner(3, 'none', 'step1', fault='missing')
-        self.assertNotEqual(r3.returncode, 0)
+        # 3. verify_opt with draft_a_tsgo+step1 (Stock vs Candidate SHA-256 + positive/negative tsgo monaco check + tsbuildinfo cleanup)
+        r3 = call_runner(3, 'verify_opt', 'draft_a_tsgo+step1')
+        self.assertEqual(r3.returncode, 0, r3.stdout + r3.stderr)
+        diffs3 = list(self.data.glob('*_3_clean_*_opt_diff.json'))
+        self.assertEqual(len(diffs3), 1)
+        diff3 = json.loads(diffs3[0].read_text())
+        self.assertTrue(diff3['strictByteExact'])
+        self.assertEqual(diff3['changedCount'], 0)
+        self.assertFalse((self.src / 'src/tsconfig.monaco.typecheck.tsbuildinfo').exists())
+        self.assertEqual(command('git', 'status', '--porcelain', '-uno', cwd=self.src), '')
+
+        # 4. Compile failure while opt=draft_a_tsgo+step1 applied MUST still restore checkout cleanly
+        r4 = call_runner(4, 'none', 'draft_a_tsgo+step1', fault='missing')
+        self.assertNotEqual(r4.returncode, 0)
         self.assertEqual(command('git', 'status', '--porcelain', '-uno', cwd=self.src), '')
         self.assertFalse((self.src / '.git/hobl_vscode_opt.json').exists())
 
-        # 4. Invalid verify_opt + opt=none must fail
-        r4 = call_runner(4, 'verify_opt', 'none')
-        self.assertNotEqual(r4.returncode, 0)
+        # 5. Invalid verify_opt + opt=none must fail
+        r5 = call_runner(5, 'verify_opt', 'none')
+        self.assertNotEqual(r5.returncode, 0)
 
         rows = list(csv.DictReader(self.iterations.read_text().splitlines(), delimiter='\t'))
-        self.assertEqual([r['opt'] for r in rows], ['draft_a+step1', 'draft_a+step1', 'step1', 'none'])
-        self.assertEqual([r['status'] for r in rows], ['pass', 'pass', 'fail', 'fail'])
+        self.assertEqual([r['opt'] for r in rows], ['draft_a+step1', 'draft_a+step1', 'draft_a_tsgo+step1', 'draft_a_tsgo+step1', 'none'])
+        self.assertEqual([r['status'] for r in rows], ['pass', 'pass', 'pass', 'fail', 'fail'])
 
     @unittest.skipUnless(os.name == 'nt', 'requires Windows PowerShell 7')
     def test_windows_opt_ab_and_verify(self):

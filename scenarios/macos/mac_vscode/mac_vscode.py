@@ -20,7 +20,7 @@ class MacVscode(scenarios.app_scenario.Scenario):
     Params.setDefault(module, 'loops', '1')
     Params.setDefault(module, 'mode', 'clean', valOptions=['clean', 'incremental'])
     Params.setDefault(module, 'diagnostic', 'none', valOptions=['none', 'cpu', 'outputs', 'verify_opt'])
-    Params.setDefault(module, 'opt', 'none', valOptions=['none', 'draft_a', 'step1', 'draft_a+step1', 'step2', 'draft_a+step2'])
+    Params.setDefault(module, 'opt', 'none', valOptions=['none', 'draft_a', 'step1', 'draft_a+step1', 'draft_a_tsgo', 'draft_a_tsgo+step1', 'step2', 'draft_a+step2'])
 
 
     def setUp(self):
@@ -32,7 +32,7 @@ class MacVscode(scenarios.app_scenario.Scenario):
         self.opt = Params.get(self.module, 'opt')
         if self.diagnostic not in ('none', 'cpu', 'outputs', 'verify_opt'):
             raise ValueError("Invalid diagnostic")
-        if self.opt not in ('none', 'draft_a', 'step1', 'draft_a+step1', 'step2', 'draft_a+step2'):
+        if self.opt not in ('none', 'draft_a', 'step1', 'draft_a+step1', 'draft_a_tsgo', 'draft_a_tsgo+step1', 'step2', 'draft_a+step2'):
             raise ValueError("Invalid opt")
         if self.diagnostic == 'verify_opt' and (self.opt == 'none' or self.mode != 'clean'):
             raise ValueError("diagnostic=verify_opt requires clean mode and opt != none")

@@ -74,13 +74,20 @@ teardown:
   real `typescript` (`@typescript/typescript6`) `bin/tsc6` entrypoint via
   `createRequire`, launch via `process.execPath`, capture `stderr`, and reject
   non-zero exit codes/signals on `close`.
+- `draft_a_tsgo`: migrates `monaco-typecheck` from single-threaded JS `tsc6` to
+  the repository's native TS7 `spawnTsgo` helper (matching `package.json`'s
+  `monaco-compile-check`), isolating its incremental cache to
+  `src/tsconfig.monaco.typecheck.tsbuildinfo` (auto-cleaned between loops,
+  leaving `out/` 100% unchanged) and waiting on `close` to flush diagnostics.
 - `step1`: eliminates synchronous pre-emit blocking and dead work in `compile-src`
   (start `spawnTsgo` immediately; run non-watch `MonacoGenerator` in a worker
   thread reusing a single `ts.LanguageService`; skip `util.loadSourcemaps()` and
   redundant full-tree `ts.parseJsonConfigFileContent()` / per-file
   `ts.getOutputFileNames()` under `transpileOnly && transpileWithEsbuild`).
   Preserves 100% SHA-256 byte-identical `out/` outputs.
-- `draft_a+step1`: combines `draft_a` and `step1` for work-matched A/B timing.
+- `draft_a+step1` / `draft_a_tsgo+step1`: combines either `monaco-typecheck`
+  variant with `step1` for three-arm work-matched A/B timing (`draft_a` vs
+  `draft_a+step1` vs `draft_a_tsgo+step1`).
 - `step2` / `draft_a+step2`: optional isolated cell replacing dev `compile-src`
   single-file `gulp.src` → `esbuild.transform()` → `gulp.dest` with native
   multi-threaded `esbuild.build({ bundle: false, outdir, outbase })` plus

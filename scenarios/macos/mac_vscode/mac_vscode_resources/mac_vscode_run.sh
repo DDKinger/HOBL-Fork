@@ -12,7 +12,7 @@ OPT=${4:-none}
 case "$LOOP" in ''|*[!0-9]*|0) exit 1 ;; esac
 case "$MODE" in clean|incremental) ;; *) exit 1 ;; esac
 case "$DIAG" in none|cpu|outputs|verify_opt) ;; *) exit 1 ;; esac
-case "$OPT" in none|draft_a|step1|draft_a+step1|step2|draft_a+step2) ;; *) exit 1 ;; esac
+case "$OPT" in none|draft_a|step1|draft_a+step1|draft_a_tsgo|draft_a_tsgo+step1|step2|draft_a+step2) ;; *) exit 1 ;; esac
 PREFIX="$LOG_DIR/mac_vscode_${LOOP}_${MODE}_$$"
 LOG_FILE="${PREFIX}_run.log"
 BUILD_LOG="${PREFIX}_build.log"
@@ -153,7 +153,7 @@ if [ "$DIAG" = verify_opt ]; then
         || fail "Opt output comparison failed; see $LOG_FILE"
     case "$OPT" in
         *draft_a*)
-            opt_patch verify_monaco "$PREFIX" "$NPM" || fail "Draft A Monaco verification failed; see $LOG_FILE"
+            opt_patch verify_monaco "$PREFIX" "$OPT" || fail "Draft A Monaco verification failed; see $LOG_FILE"
             ;;
     esac
 elif [ "$DIAG" = cpu ] && [ "$LOOP" = 1 ]; then

@@ -22,7 +22,7 @@ class Vscode(scenarios.app_scenario.Scenario):
     Params.setDefault(module, 'diagnostic', 'none', valOptions=['none', 'etw', 'outputs', 'verify_opt'])
     Params.setDefault(module, 'layout', 'default', valOptions=['default', 'C', 'D'])
     Params.setDefault(module, 'exclusions', '0', valOptions=['0', '1'])
-    Params.setDefault(module, 'opt', 'none', valOptions=['none', 'draft_a', 'step1', 'draft_a+step1', 'step2', 'draft_a+step2'])
+    Params.setDefault(module, 'opt', 'none', valOptions=['none', 'draft_a', 'step1', 'draft_a+step1', 'draft_a_tsgo', 'draft_a_tsgo+step1', 'step2', 'draft_a+step2'])
 
 
     def setUp(self):
@@ -36,7 +36,7 @@ class Vscode(scenarios.app_scenario.Scenario):
         self.layout = Params.get(self.module, 'layout')
         self.exclusions = Params.get(self.module, 'exclusions')
         self.opt = Params.get(self.module, 'opt')
-        if self.opt not in ('none', 'draft_a', 'step1', 'draft_a+step1', 'step2', 'draft_a+step2'):
+        if self.opt not in ('none', 'draft_a', 'step1', 'draft_a+step1', 'draft_a_tsgo', 'draft_a_tsgo+step1', 'step2', 'draft_a+step2'):
             raise ValueError("Invalid opt")
         if self.layout not in ('default', 'C', 'D') or self.exclusions not in ('0', '1'):
             raise ValueError("Invalid P4 layout")

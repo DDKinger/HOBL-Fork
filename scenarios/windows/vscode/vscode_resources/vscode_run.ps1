@@ -6,7 +6,7 @@ param(
     [ValidateSet('none', 'etw', 'outputs', 'verify_opt')][string]$Diagnostic = 'none',
     [ValidateSet('default', 'C', 'D')][string]$Layout = 'default',
     [ValidateSet(0, 1)][int]$Exclusions = 0,
-    [ValidateSet('none', 'draft_a', 'step1', 'draft_a+step1', 'step2', 'draft_a+step2')][string]$Opt = 'none'
+    [ValidateSet('none', 'draft_a', 'step1', 'draft_a+step1', 'draft_a_tsgo', 'draft_a_tsgo+step1', 'step2', 'draft_a+step2')][string]$Opt = 'none'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -187,7 +187,7 @@ public sealed class HoblRunPhaseProvider : EventSource
         Invoke-OptPatch @('hash_out', "${prefix}_opt_hashes.json")
         Invoke-OptPatch @('compare_hashes', "${prefix}_stock_hashes.json", "${prefix}_opt_hashes.json", "${prefix}_opt_diff.json", $Opt)
         if ($Opt -like '*draft_a*') {
-            Invoke-OptPatch @('verify_monaco', $prefix, $npm)
+            Invoke-OptPatch @('verify_monaco', $prefix, $Opt)
         }
     } elseif ($Diagnostic -ne 'none' -and $Loop -eq 1) {
         & $node ./node_modules/.bin/tsc6 -p ./src/tsconfig.monaco.json --noEmit *> "${prefix}_monaco.log"
