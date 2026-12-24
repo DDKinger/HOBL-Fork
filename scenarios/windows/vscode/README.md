@@ -14,7 +14,7 @@ Node.js build benchmark.
 
 ```powershell
 winget install --id Git.Git --source winget
-winget install --id OpenJS.NodeJS.LTS --source winget --version 24.18.0 --architecture x64  # arm64 on ARM64
+winget install --id OpenJS.NodeJS.24 --source winget --version 24.18.0 --architecture x64  # arm64 on ARM64
 pyenv install 3.12.10; pyenv local 3.12.10
 # + Visual Studio 2022 C++ build tools (needed by node-gyp)
 

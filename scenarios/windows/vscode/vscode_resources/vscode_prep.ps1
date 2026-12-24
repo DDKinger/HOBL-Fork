@@ -186,9 +186,9 @@ check($lastexitcode)
 # -------------------------------------------------------------------
 "-- Installing Node.js 24.18.0 ($logSuffix)" | log
 if ($isARM64) {
-    winget install --id OpenJS.NodeJS.LTS --version 24.18.0 --architecture arm64 --source winget --accept-source-agreements --accept-package-agreements --force
+    winget install --id OpenJS.NodeJS.24 --version 24.18.0 --architecture arm64 --source winget --accept-source-agreements --accept-package-agreements --force
 } else {
-    winget install --id OpenJS.NodeJS.LTS --version 24.18.0 --architecture x64 --source winget --accept-source-agreements --accept-package-agreements --force
+    winget install --id OpenJS.NodeJS.24 --version 24.18.0 --architecture x64 --source winget --accept-source-agreements --accept-package-agreements --force
 }
 checkWinget($lastexitcode)
 $Env:Path = [System.Environment]::GetEnvironmentVariable("Path", "Machine") + ";" + [System.Environment]::GetEnvironmentVariable("Path", "User")
