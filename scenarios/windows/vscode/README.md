@@ -47,6 +47,21 @@ content hashes after both invocations. `mac_vscode:diagnostic=cpu` samples the
 not including work after the last observation). All diagnostics also run a separate
 Monaco command after the first build to check its exit status. Default: `none`.
 
+### P4 matched storage experiment (Windows, dedicated lab DUT only)
+
+With the existing prep, use `vscode:layout=C` (NTFS) or `vscode:layout=D`
+(trusted ReFS on the same disk). A one-time copy outside timing preserves the
+prepared dependencies and localizes npm links. Both use `X:\vsc4\{s,npm,tmp}`
+for checkout, npm cache and TEMP/TMP; Node remains on the OS drive. These
+dedicated copies persist between rows; do not use them as working checkouts.
+Use clean builds, `global:trace=0`, no `power_light`. `vscode:exclusions=1`
+requires the dedicated layout and an authorized test environment. It measures
+temporary path exclusions for those three directories and the Node installation
+only during the build. Never interrupt a row: cleanup checks the original path
+set, with a journal for teardown recovery. Check `*_run.log` for idle WPR,
+same-boot evidence and restoration after **every** loop. Ordinary runs default
+to `layout=default exclusions=0`.
+
 ### Timing and verification
 
 - `clean` removes generated client, extension, media, TypeScript build info and Copilot

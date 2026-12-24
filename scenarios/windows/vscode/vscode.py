@@ -20,6 +20,8 @@ class Vscode(scenarios.app_scenario.Scenario):
     Params.setDefault(module, 'loops', '1')
     Params.setDefault(module, 'mode', 'clean', valOptions=['clean', 'incremental'])
     Params.setDefault(module, 'diagnostic', 'none', valOptions=['none', 'etw', 'outputs'])
+    Params.setDefault(module, 'layout', 'default', valOptions=['default', 'C', 'D'])
+    Params.setDefault(module, 'exclusions', '0', valOptions=['0', '1'])
 
 
     def setUp(self):
@@ -30,6 +32,14 @@ class Vscode(scenarios.app_scenario.Scenario):
         self.diagnostic = Params.get(self.module, 'diagnostic')
         if self.diagnostic not in ('none', 'etw', 'outputs'):
             raise ValueError("Invalid diagnostic")
+        self.layout = Params.get(self.module, 'layout')
+        self.exclusions = Params.get(self.module, 'exclusions')
+        if self.layout not in ('default', 'C', 'D') or self.exclusions not in ('0', '1'):
+            raise ValueError("Invalid P4 layout")
+        if self.layout != 'default' and (self.diagnostic != 'none' or self.mode != 'clean'):
+            raise ValueError("Explicit layout requires untraced clean runs")
+        if self.layout == 'default' and self.exclusions != '0':
+            raise ValueError("Temporary exclusions require a dedicated P4 layout")
         if int(self.loops) < 1 or self.mode not in ('clean', 'incremental'):
             raise ValueError("Expected positive loops and mode=clean or incremental")
 
@@ -58,16 +68,19 @@ class Vscode(scenarios.app_scenario.Scenario):
     def runTest(self):
         for i in range(int(self.loops)):
             logging.info(f"Running loop {i + 1}")
-            self._call(["pwsh", f"{self.target}\\{self.module}_run.ps1 -Loop {i + 1} -Mode {self.mode} -Diagnostic {self.diagnostic}"], timeout=3600)
+            args = (f"{self.target}\\{self.module}_run.ps1 -Loop {i + 1} -Mode {self.mode} "
+                    f"-Diagnostic {self.diagnostic} -Layout {self.layout} -Exclusions {self.exclusions}")
+            self._call(["pwsh", args], timeout=3600)
 
 
     def tearDown(self):
         logging.info("Performing teardown.")
         # Call base class tearDown() to stop measurement, copy back data from DUT, and call tool callbacks
-        scenarios.app_scenario.Scenario.tearDown(self)
-
-        logging.info("Executing teardown script.")
-        self._call(["pwsh", f"{self.target}\\{self.module}_teardown.ps1"])
+        try:
+            scenarios.app_scenario.Scenario.tearDown(self)
+        finally:
+            logging.info("Executing teardown script.")
+            self._call(["pwsh", f"{self.target}\\{self.module}_teardown.ps1 -Layout {self.layout}"])
 
 
     def kill(self):

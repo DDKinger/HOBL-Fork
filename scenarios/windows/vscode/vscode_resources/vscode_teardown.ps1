@@ -1,8 +1,16 @@
 param(
-    [string]$logFile = ""
+    [string]$logFile = "",
+    [ValidateSet('default', 'C', 'D')][string]$Layout = 'default'
 )
 
 $scriptDrive = Split-Path -Qualifier $PSScriptRoot
+. "$PSScriptRoot\vscode_layout.ps1"
+Restore-BuildPaths
+if ($Layout -ne 'default') {
+    # P4 uses a separate checkout. The next prepare validates it and cleans all outputs.
+    Write-Host "P4 teardown verified; baseline exclusions=$(@(Get-ProtectionPaths).Count)"
+    exit 0
+}
 if (-not $logFile) { $logFile = "$scriptDrive\hobl_data\vscode_teardown.log" }
 $vscodePath = "$scriptDrive\vscode"
 

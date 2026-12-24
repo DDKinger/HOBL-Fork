@@ -3,7 +3,9 @@ param(
     [string]$LogFile = '',
     [ValidateRange(1, 2147483647)][int]$Loop = 1,
     [ValidateSet('clean', 'incremental')][string]$Mode = 'clean',
-    [ValidateSet('none', 'etw', 'outputs')][string]$Diagnostic = 'none'
+    [ValidateSet('none', 'etw', 'outputs')][string]$Diagnostic = 'none',
+    [ValidateSet('default', 'C', 'D')][string]$Layout = 'default',
+    [ValidateSet(0, 1)][int]$Exclusions = 0
 )
 
 $ErrorActionPreference = 'Stop'
@@ -38,6 +40,10 @@ function Write-RunPhaseMarker([string]$marker) {
 
 try {
     Log "loop=$Loop mode=$Mode timestamp=$timestamp"
+    if (($Layout -eq 'default' -and $Exclusions) -or
+        ($Layout -ne 'default' -and ($Mode -ne 'clean' -or $Diagnostic -ne 'none'))) {
+        throw 'Invalid P4 layout and profiling combination'
+    }
     if ($Diagnostic -ne 'none') {
         Log "DIAGNOSTIC ONLY: $Diagnostic"
         if ($Diagnostic -eq 'outputs') { $env:HOBL_OUTPUT_HASHES = '1' }
@@ -79,7 +85,12 @@ public sealed class HoblRunPhaseProvider : EventSource
     if ($node -ne "$env:ProgramFiles\nodejs\node.exe" -or $npm -ne "$env:ProgramFiles\nodejs\npm.cmd") {
         throw 'Expected the Node.js MSI toolchain'
     }
-    Set-Location -LiteralPath "$drive\vscode"
+    if ($Layout -eq 'default') {
+        Set-Location -LiteralPath "$drive\vscode"
+    } else {
+        . "$PSScriptRoot\vscode_layout.ps1"
+        Initialize-BuildLayout $Layout
+    }
     Check-Benchmark prepare
     $env:npm_config_offline = 'true'
     $env:npm_config_update_notifier = 'false'
@@ -111,12 +122,17 @@ public sealed class HoblRunPhaseProvider : EventSource
     $env:HOBL_NETWORK_LOG = "${prefix}_build_network.log"
     $env:NODE_OPTIONS = "--require=`"$guard`""
     Write-RunPhaseMarker 'phase.run_prep.end'
-    Write-RunPhaseMarker 'phase.run_build.start'
-    $timer = [Diagnostics.Stopwatch]::StartNew()
-    & $npm run compile *> "${prefix}_build.log"
-    $timer.Stop()
-    $buildCode = $LASTEXITCODE
-    Write-RunPhaseMarker 'phase.run_build.end'
+    try {
+        if ($Layout -ne 'default') { Enter-BuildProtection }
+        Write-RunPhaseMarker 'phase.run_build.start'
+        $timer = [Diagnostics.Stopwatch]::StartNew()
+        & $npm run compile *> "${prefix}_build.log"
+        $timer.Stop()
+        $buildCode = $LASTEXITCODE
+        Write-RunPhaseMarker 'phase.run_build.end'
+    } finally {
+        if ($Layout -ne 'default') { Exit-BuildProtection }
+    }
     if ($recording) {
         wpr -stop "${prefix}_build.etl" -skipPdbGen 2>&1 | ForEach-Object { Log "$_" }
         if ($LASTEXITCODE -ne 0) { throw 'WPR stop failed' }
