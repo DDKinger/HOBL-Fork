@@ -23,6 +23,8 @@ class Llvm(scenarios.app_scenario.Scenario):
 
     # Set default parameters
     Params.setDefault(module, 'loops', '1')
+    Params.setDefault(module, 'aligned_jobs', '', desc="Positive Ninja job count opts into the AArch64-only recipe on a provisioned ARM64 DUT.")
+    Params.setDefault(module, 'aligned_profile', '0', desc="Diagnostic Ninja and lld-link logs instead of timing. Requires aligned_jobs.", valOptions=['0', '1'])
     Params.setDefault(module, 'installer_path', '', desc="Optional host-side LLVM MSI path; never committed or downloaded implicitly.")
     Params.setDefault(module, 'installer_sha256', '', desc="Required approved SHA-256 when installer_path is set.")
     Params.setDefault(module, 'compiler_version', '', desc="Required MSI/compiler version (major.minor.patch) when installer_path is set; source tag is unchanged.")
@@ -48,6 +50,10 @@ class Llvm(scenarios.app_scenario.Scenario):
         # Get parameters
         self.platform = Params.get('global', 'platform')
         self.loops = Params.get(self.module, 'loops')
+        self.aligned_jobs = Params.get(self.module, 'aligned_jobs').strip()
+        self.aligned_profile = Params.get(self.module, 'aligned_profile')
+        if self.aligned_profile not in ('0', '1') or (self.aligned_profile == '1' and not self.aligned_jobs):
+            raise ValueError('aligned_profile must be 0 or 1 and profiling requires aligned_jobs.')
 
         self.target = f"{self.dut_exec_path}\\{self.resources}"
 
@@ -55,6 +61,21 @@ class Llvm(scenarios.app_scenario.Scenario):
         self.installer_sha256 = Params.get(self.module, 'installer_sha256').strip().lower()
         self.compiler_version = Params.get(self.module, 'compiler_version').strip()
         allow_unsigned = Params.get(self.module, 'allow_unsigned_installer') == '1'
+        if self.aligned_jobs:
+            if installer or self.installer_sha256 or self.compiler_version or allow_unsigned:
+                raise ValueError('Aligned LLVM uses the preinstalled 21.1.8 compiler, not MSI options.')
+            if not re.fullmatch(r'[1-9][0-9]*', self.aligned_jobs) or int(self.loops) < 1:
+                raise ValueError('Aligned LLVM requires positive integer aligned_jobs and loops.')
+            # Never replace the legacy resource directory: it holds MSI receipts and markers.
+            self.target = f"{self.dut_exec_path}\\llvm_aligned"
+            self._upload(r"utilities\open_source\llvm_aligned", self.dut_exec_path)
+            self._upload(r"scenarios\windows\llvm\llvm_resources\llvm_toolchain.ps1", self.target, check_modified=False)
+            try:
+                self._call_aligned(0)
+            finally:
+                self._copy_data_from_remote(self.result_dir)
+            return scenarios.app_scenario.Scenario.setUp(self)
+
         if installer:
             if not re.fullmatch(r'[0-9a-f]{64}', self.installer_sha256):
                 raise ValueError('llvm:installer_sha256 must be the approved 64-character SHA-256.')
@@ -120,10 +141,19 @@ class Llvm(scenarios.app_scenario.Scenario):
         scenarios.app_scenario.Scenario.setUp(self)
 
 
+    def _call_aligned(self, loop):
+        self._call(self._powershell_command(
+            f"{self.target}\\launch.ps1", Jobs=self.aligned_jobs, Loop=loop, DataDir=self.dut_data_path,
+            AlignedProfile=self.aligned_profile == '1',
+        ), timeout=3600)
+
     def runTest(self):
         start_time = datetime.now().astimezone().isoformat()
         for i in range(int(self.loops)):
             logging.info(f"Running loop {i + 1}")
+            if self.aligned_jobs:
+                self._call_aligned(i + 1)
+                continue
             # Disable fail_on_exception because ninja build output includes LLVM source
             # filenames containing "Exception" (e.g., exception handling code), which
             # triggers a false positive in _call's output scanning.

@@ -17,15 +17,16 @@ import unittest
 from unittest.mock import Mock, patch
 
 
-def load_scenario():
+def load_scenario(name='llvm'):
     framework = types.ModuleType('scenarios')
     app = types.ModuleType('scenarios.app_scenario')
     app.Scenario = type('Scenario', (), {'setUp': lambda self: None})
     framework.app_scenario = app
     parameters = types.ModuleType('parameters')
     parameters.Params = type('Params', (), {'setDefault': staticmethod(lambda *a, **k: None), 'get': Mock()})
-    path = Path(__file__).parents[1] / 'llvm.py'
-    spec = importlib.util.spec_from_file_location('llvm', path)
+    platform = 'macos' if name == 'mac_llvm' else 'windows'
+    path = Path(__file__).parents[3] / platform / name / f'{name}.py'
+    spec = importlib.util.spec_from_file_location(name, path)
     module = importlib.util.module_from_spec(spec)
     with patch.dict(sys.modules, {'scenarios': framework, 'scenarios.app_scenario': app, 'parameters': parameters}):
         spec.loader.exec_module(module)
@@ -44,7 +45,8 @@ class MsiPrepTests(unittest.TestCase):
         self.msi = Path(self.temp.name) / "approved compiler's build.msi"
         self.msi.write_bytes(b'fake MSI bytes - never installed')
         self.sha = hashlib.sha256(self.msi.read_bytes()).hexdigest()
-        self.values = {'platform': 'Windows', 'loops': '1', 'installer_path': str(self.msi),
+        self.values = {'platform': 'Windows', 'loops': '1', 'aligned_jobs': '', 'aligned_profile': '0',
+                       'installer_path': str(self.msi),
                        'installer_sha256': self.sha, 'compiler_version': '24.0.0', 'allow_unsigned_installer': '1'}
         self.module.Params.get.side_effect = lambda section, key: self.values[key]
         self.scenario = self.module.Llvm()
@@ -69,6 +71,13 @@ class MsiPrepTests(unittest.TestCase):
     def test_bad_hash_fails_before_upload(self):
         self.values['installer_sha256'] = '0' * 64
         with self.assertRaisesRegex(ValueError, 'does not match'):
+            self.scenario.setUp()
+        self.scenario._upload.assert_not_called()
+        self.scenario._call.assert_not_called()
+
+    def test_aligned_jobs_rejects_installer_before_upload(self):
+        self.values['aligned_jobs'] = '16'
+        with self.assertRaisesRegex(ValueError, 'MSI options'):
             self.scenario.setUp()
         self.scenario._upload.assert_not_called()
         self.scenario._call.assert_not_called()
@@ -188,6 +197,59 @@ class MsiPrepTests(unittest.TestCase):
         self.scenario.setUp()
         self.scenario._check_remote_file_exists.assert_not_called()
         self.scenario._upload.assert_not_called()
+
+
+class AlignedHostTests(unittest.TestCase):
+    def test_aligned_setup_refreshes_resources_and_bypasses_legacy_prep(self):
+        for name in ('llvm', 'mac_llvm'):
+            with self.subTest(name=name):
+                module = load_scenario(name)
+                windows = name == 'llvm'
+                scenario = module.Llvm() if windows else module.MacLlvm()
+                values = {'platform': 'Windows' if windows else 'MacOS', 'loops': '2', 'aligned_jobs': '16',
+                          'aligned_profile': '0'}
+                module.Params.get.side_effect = lambda section, key: values.get(key, '')
+                scenario.dut_exec_path = r'C:\hobl_bin' if windows else '/Users/Shared/hobl_bin'
+                scenario.dut_data_path = 'unused'
+                scenario.result_dir = 'unused'
+                scenario._upload = Mock()
+                scenario._call = Mock()
+                scenario._copy_data_from_remote = Mock()
+                scenario.setUp()
+                scenario.setUp()
+                scenario.runTest()
+                uploads = [call.args[0] for call in scenario._upload.call_args_list]
+                self.assertEqual(uploads.count(r'utilities\open_source\llvm_aligned'), 2)
+                commands = [call.args[0] for call in scenario._call.call_args_list]
+                self.assertEqual(len(commands), 4)
+                for command, loop in zip(commands, (0, 0, 1, 2)):
+                    if windows:
+                        self.assertIn(f"-Jobs '16' -Loop '{loop}'", decode(command))
+                        self.assertNotIn('-AlignedProfile', decode(command))
+                    else:
+                        self.assertIn(f'driver.py" 16 {loop} ', command[1])
+                        self.assertNotIn('--profile', command[1])
+                values['aligned_profile'] = '1'
+                scenario._call.reset_mock()
+                scenario.setUp()
+                scenario.runTest()
+                for call in scenario._call.call_args_list:
+                    command = call.args[0]
+                    if windows:
+                        self.assertIn('-AlignedProfile', decode(command))
+                    else:
+                        self.assertIn('--profile', command[1])
+
+    def test_invalid_parallelism_never_falls_back_to_legacy_prep(self):
+        for name in ('llvm', 'mac_llvm'):
+            module = load_scenario(name)
+            scenario = module.Llvm() if name == 'llvm' else module.MacLlvm()
+            scenario.dut_exec_path = 'unused'
+            for jobs, profile in (('0', '0'), ('-1', '0'), ('16;echo', '0'), ('', '1'), ('16', '2')):
+                values = {'aligned_jobs': jobs, 'aligned_profile': profile, 'loops': '1'}
+                module.Params.get.side_effect = lambda section, key: values.get(key, '')
+                with self.assertRaisesRegex(ValueError, 'aligned_jobs'):
+                    scenario.setUp()
 
 
 if __name__ == '__main__':

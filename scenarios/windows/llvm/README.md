@@ -12,6 +12,43 @@ heavy, real-world CPU / memory / I/O compile workload.
 - A pre-built LLVM 21.1.8 toolchain (installer → `C:\Program Files\llvm`)
 - Clones `llvm/llvm-project` @ `llvmorg-21.1.8` to `<drive>\llvm-project`; build dir `<drive>\build_llvm`
 
+## Opt-in ARM64 comparison (Windows and macOS)
+
+Leave `aligned_jobs` empty to keep the original recipes, including their prep markers.
+Set the same positive Ninja job count on both already-provisioned devices, for example:
+
+| Windows ARM64 | Apple Silicon |
+| --- | --- |
+| `llvm:aligned_jobs=16` `llvm:loops=1` | `mac_llvm:aligned_jobs=16` `mac_llvm:loops=1` |
+
+Both need Git, CMake 3.24+ and Ninja. Windows requires native LLVM 21.1.8,
+Visual Studio ARM64 tools, the Windows SDK and pyenv Python. macOS uses
+the selected Xcode/CLT Apple Clang and `/usr/bin/python3`. No software is
+installed by the aligned recipe; Windows MSI options cannot be combined with it.
+
+Every setup refreshes `hobl_bin/llvm_aligned` and configures a separate
+`llvm-a64-21.1.8/{src,build}` beside `hobl_bin`. The first setup shallow-clones
+the tag; a dirty or wrong-revision checkout is rejected, not reset. Both use
+Ninja, Release, `clang;lld`, AArch64 only and `LLVM_ENABLE_LTO=OFF`.
+The shared driver checks the cache and toolchain, requires `ninja -t clean`
+to succeed, times only Ninja's default build and checks the resulting clang and lld.
+
+Use `<scenario>_loops.csv` for the complete wall-time series, not the last-loop
+`<scenario>_results.csv`. Inspect `<scenario>_aligned.json`, the configure log
+and numbered clean/build logs before comparing samples. Platform-specific
+objects, resource compilation, link formats and compiler builds can still differ.
+
+### Separate diagnostic run
+
+For a **separate** one-loop run add `llvm:aligned_profile=1` or
+`mac_llvm:aligned_profile=1` alongside `aligned_jobs` (default profile: `0`).
+This uses `build-profile`, not `build`. It does not time the build or publish
+benchmark CSVs. Each `<scenario>_profile_loop_NNN.ninja_log` starts with an
+empty history; pair it with the same prefix's `_build.log`. Windows also
+requires the adjacent `lld-link.exe`; the build log includes its `/time`
+tables. `LINK` and `VERBOSE` are scoped to the diagnostic Ninja process.
+Never mix these runs with the uninstrumented timing series.
+
 ## Optional approved MSI compiler (Windows)
 
 To use a supplied compiler instead of manually installing it before the test,

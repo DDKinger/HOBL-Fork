@@ -7,6 +7,7 @@
 
 import logging
 import os
+import re
 import scenarios.app_scenario
 from parameters import Params
 import time
@@ -20,12 +21,29 @@ class MacLlvm(scenarios.app_scenario.Scenario):
 
     # Set default parameters
     Params.setDefault(module, 'loops', '1')
+    Params.setDefault(module, 'aligned_jobs', '', desc="Positive Ninja job count opts into the AArch64-only recipe on a provisioned Apple Silicon DUT.")
+    Params.setDefault(module, 'aligned_profile', '0', desc="Diagnostic Ninja logs instead of timing. Requires aligned_jobs.", valOptions=['0', '1'])
 
 
     def setUp(self):
         # Get parameters
         self.platform = Params.get('global', 'platform')
         self.loops = Params.get(self.module, 'loops')
+        self.aligned_jobs = Params.get(self.module, 'aligned_jobs').strip()
+        self.aligned_profile = Params.get(self.module, 'aligned_profile')
+        if self.aligned_profile not in ('0', '1') or (self.aligned_profile == '1' and not self.aligned_jobs):
+            raise ValueError('aligned_profile must be 0 or 1 and profiling requires aligned_jobs.')
+
+        if self.aligned_jobs:
+            if not re.fullmatch(r'[1-9][0-9]*', self.aligned_jobs) or int(self.loops) < 1:
+                raise ValueError('Aligned LLVM requires positive integer aligned_jobs and loops.')
+            self.target = f"{self.dut_exec_path}/llvm_aligned"
+            self._upload(r"utilities\open_source\llvm_aligned", self.dut_exec_path)
+            try:
+                self._call_aligned(0)
+            finally:
+                self._copy_data_from_remote(self.result_dir)
+            return scenarios.app_scenario.Scenario.setUp(self)
 
         self.target = f"{self.dut_exec_path}/{self.resources}"
 
@@ -53,9 +71,17 @@ class MacLlvm(scenarios.app_scenario.Scenario):
         scenarios.app_scenario.Scenario.setUp(self)
 
 
+    def _call_aligned(self, loop):
+        profile = ' --profile' if self.aligned_profile == '1' else ''
+        self._call(["/usr/bin/python3", f'"{self.target}/driver.py" {self.aligned_jobs} {loop} "{self.dut_data_path}"{profile}'],
+                   timeout=3600)
+
     def runTest(self):
         for i in range(int(self.loops)):
             logging.info(f"Running loop {i + 1}")
+            if self.aligned_jobs:
+                self._call_aligned(i + 1)
+                continue
             # Disable fail_on_exception because ninja build output includes LLVM source
             # filenames containing "Exception" (e.g., exception handling code), which
             # triggers a false positive in _call's output scanning.
