@@ -6,6 +6,16 @@ param(
 $scriptDrive = Split-Path -Qualifier $PSScriptRoot
 . "$PSScriptRoot\vscode_layout.ps1"
 Restore-BuildPaths
+$optHelper = Join-Path $PSScriptRoot "..\vscode_benchmark\opt_patches.cjs"
+$checkoutForRestore = if ($Layout -eq 'default') { "$scriptDrive\vscode" } else { "${Layout}:\vsc4\s" }
+if ((Test-Path -LiteralPath $optHelper) -and (Test-Path -LiteralPath (Join-Path $checkoutForRestore ".git\hobl_vscode_opt.json"))) {
+    $nodeExe = (Get-Command node.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+    if ($nodeExe) {
+        Push-Location -LiteralPath $checkoutForRestore
+        try { & $nodeExe $optHelper restore } finally { Pop-Location }
+        if ($LASTEXITCODE -ne 0) { throw 'Teardown opt patch restore failed' }
+    }
+}
 if ($Layout -ne 'default') {
     # P4 uses a separate checkout. The next prepare validates it and cleans all outputs.
     Write-Host "P4 teardown verified; baseline exclusions=$(@(Get-ProtectionPaths).Count)"

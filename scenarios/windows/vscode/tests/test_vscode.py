@@ -237,6 +237,257 @@ exit "$rc"
     def test_mac_shell(self):
         self.exercise(True)
 
+    def setup_opt_sources(self):
+        """Seed minimal VS Code 1.132.0 anchor snippets matching all opt_patches.cjs transforms."""
+        put(self.src / 'package.json', '{"type":"module"}\n')
+        put(self.src / 'build/gulpfile.editor.ts', (
+            "import * as fs from 'fs';\n"
+            "import { createReporter } from './lib/reporter.ts';\n"
+            "function createTscCompileTask(watch: boolean) {\n"
+            "\treturn () => {\n"
+            "\t\treturn new Promise((resolve, reject) => {\n"
+            "\t\t\tconst args = ['./node_modules/.bin/tsc6', '-p', './src/tsconfig.monaco.json', '--noEmit'];\n"
+            "\t\t\tif (watch) {\n"
+            "\t\t\t\targs.push('-w');\n"
+            "\t\t\t}\n"
+            "\t\t\tconst child = cp.spawn(`node`, args, {\n"
+            "\t\t\t\tcwd: path.join(import.meta.dirname, '..'),\n"
+            "\t\t\t\t// stdio: [null, 'pipe', 'inherit']\n"
+            "\t\t\t});\n"
+            "\t\t\tchild.stdout.on('data', data => {\n"
+            "\t\t\t\tif (false) {\n"
+            "\t\t\t\t} else if (str.indexOf('Compilation complete') >= 0) {\n"
+            "\t\t\t\t\t// @ts-ignore\n"
+            "\t\t\t\t\treport.end();\n\n"
+            "\t\t\t\t} else if (str) {\n"
+            "\t\t\t\t\tconst match = /(.*\\(\\d+,\\d+\\): )(.*: )(.*)/.exec(str);\n"
+            "\t\t\t\t\tif (match) {\n"
+            "\t\t\t\t\t\t// trying to massage the message so that it matches the gulp-tsb error messages\n"
+            "\t\t\t\t\t\t// e.g. src/vs/base/common/strings.ts(663,5): error TS2322: Type '1234' is not assignable to type 'string'.\n"
+            "\t\t\t\t\t\tconst fullpath = path.join(root, match[1]);\n"
+            "\t\t\t\t\t\tconst message = match[3];\n"
+            "\t\t\t\t\t\treporter(fullpath + message);\n"
+            "\t\t\t\t\t} else {\n"
+            "\t\t\t\t\t\treporter(str);\n"
+            "\t\t\t\t\t}\n"
+            "\t\t\t\t}\n"
+            "\t\t\t});\n"
+            "\t\t\tchild.on('exit', resolve);\n"
+            "\t\t\tchild.on('error', reject);\n"
+            "\t\t});\n"
+            "\t};\n"
+            "}\n"
+        ))
+        put(self.src / 'build/lib/tsconfigUtils.ts', (
+            "export function getTargetStringFromTsConfig(configFilePath: string): string {\n"
+            "\tconst cmdLine = ts.parseJsonConfigFileContent(parsed.config, ts.sys, dirname(configFilePath), {});\n"
+            "\treturn String(cmdLine.options.target);\n"
+            "}\n"
+        ))
+        put(self.src / 'build/lib/tsb/index.ts', (
+            "export function create(projectPath: string, existingOptions: any, config: any) {\n"
+            "\tconst cmdLine = ts.parseJsonConfigFileContent(parsed.config, ts.sys, dirname(projectPath), existingOptions);\n"
+            "\tif (cmdLine.errors.length > 0) {\n"
+            "\t\tcmdLine.errors.forEach(printDiagnostic);\n"
+            "\t\treturn createNullCompiler();\n"
+            "\t}\n"
+            "\tconst result: any = () => {};\n"
+            "\tresult.src = (opts?: { cwd?: string; base?: string }) => {\n"
+            "\t\tlet _pos = 0;\n"
+            "\t\tconst _fileNames = cmdLine.fileNames.slice(0);\n"
+            "\t\treturn _fileNames[_pos];\n"
+            "\t};\n"
+            "\treturn result;\n"
+            "}\n"
+        ))
+        put(self.src / 'build/lib/tsb/transpiler.ts', (
+            "class ESBuildTranspiler {\n"
+            "\ttranspile(file: any) {\n"
+            "\t\t\tconst outBase = this._cmdLine.options.outDir ?? file.base;\n"
+            "\t\t\tconst outPath = this._outputFileNames.getOutputFileName(file.path);\n"
+            "\t\t\treturn [outBase, outPath];\n"
+            "\t}\n"
+            "}\n"
+        ))
+        put(self.src / 'build/lib/monaco-api.ts', (
+            "import fs from 'fs';\n"
+            "import path from 'path';\n"
+            "export class DeclarationResolver {\n"
+            "\tprivate _sourceFileCache: { [moduleId: string]: CacheEntry | null };\n"
+            "\tprivate readonly _fsProvider: FSProvider;\n"
+            "\tprivate _getDeclarationSourceFile(moduleId: string): any {\n"
+            "\t\tconst fileContents = this._fsProvider.readFileSync(moduleId, fileName).toString();\n"
+            "\t\tconst fileMap: IFileMap = new Map([\n"
+            "\t\t\t['file.ts', fileContents]\n"
+            "\t\t]);\n"
+            "\t\tconst service = this.ts.createLanguageService(new TypeScriptLanguageServiceHost(this.ts, fileMap, {}));\n"
+            "\t\tconst text = service.getEmitOutput('file.ts', true, true).outputFiles[0].text;\n"
+            "\t\treturn new CacheEntry(\n"
+            "\t\t\tthis.ts.createSourceFile(fileName, text, this.ts.ScriptTarget.ES5),\n"
+            "\t\t\tmtime\n"
+            "\t\t);\n"
+            "\t}\n"
+            "}\n"
+            "export function execute(): IMonacoDeclarationResult {\n"
+            "\tconst r = run3(new DeclarationResolver(new FSProvider()));\n"
+            "\tif (!r) {\n"
+            "\t\tthrow new Error(`monaco.d.ts generation error - Cannot continue`);\n"
+            "\t}\n"
+            "\treturn r;\n"
+            "}\n"
+        ))
+        put(self.src / 'build/lib/compilation.ts', (
+            "import os from 'os';\n"
+            "export function createCompile(src: string, { transpileOnly }: any) {\n"
+            "\treturn input\n"
+            "\t\t\t.pipe(util.loadSourcemaps());\n"
+            "}\n"
+            "export function compileTask(src: string, out: string, build: boolean, options: any = {}) {\n"
+            "\tconst task = async () => {\n"
+            "\t\t// For dev builds we can transpile with esbuild for speed and type-check with tsgo (no emit).\n"
+            "\t\t// For `build`, keep the full tsb pipeline because the NLS step requires `file.sourceMap`.\n"
+            "\t\tconst compile = createCompile(src, { build, emitError: true, transpileOnly: build ? false : { esbuild: true }, preserveEnglish: !!options.preserveEnglish });\n"
+            "\t\tconst srcPipe = gulp.src(`${src}/**`, { base: `${src}` });\n"
+            "\t\tconst generator = new MonacoGenerator(false);\n"
+            "\t\tif (src === 'src') {\n"
+            "\t\t\tgenerator.execute();\n"
+            "\t\t}\n"
+            "\t\tconst emit = util.streamToPromise(srcPipe.pipe(generator.stream).pipe(compile()).pipe(gulp.dest(out)));\n"
+            "\t\tconst typecheck = spawnTsgo(compile.projectPath, { taskName: `compile-${path.basename(src)}`, noEmit: true });\n\n"
+            "\t\tawait Promise.all([emit, typecheck]);\n"
+            "\t};\n"
+            "\ttask.taskName = `compile-${path.basename(src)}`;\n"
+            "\treturn task;\n"
+            "}\n"
+        ))
+        command('git', 'add', '.', cwd=self.src)
+        command('git', '-c', 'user.name=Fixture', '-c', 'user.email=test@example.invalid',
+                'commit', '-qm', 'add opt fixture sources', cwd=self.src)
+        self.head = command('git', 'rev-parse', 'HEAD', cwd=self.src)
+
+    def test_opt_patches_unit(self):
+        self.fixture(False)
+        self.setup_opt_sources()
+        opt_js = str(self.helpers / 'opt_patches.cjs')
+        for opt in ('draft_a', 'step1', 'draft_a+step1', 'step2', 'draft_a+step2'):
+            res = subprocess.run(['node', opt_js, 'apply', opt, str(self.data / opt)], cwd=self.src, text=True, capture_output=True)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertTrue((self.src / '.git/hobl_vscode_opt.json').exists())
+            self.assertTrue((self.data / f'{opt}_opt.json').exists())
+            res2 = subprocess.run(['node', opt_js, 'restore'], cwd=self.src, text=True, capture_output=True)
+            self.assertEqual(res2.returncode, 0, res2.stdout + res2.stderr)
+            self.assertFalse((self.src / '.git/hobl_vscode_opt.json').exists())
+            self.assertEqual(command('git', 'status', '--porcelain', '-uno', cwd=self.src), '')
+        # Unknown opt must fail
+        bad = subprocess.run(['node', opt_js, 'apply', 'bogus'], cwd=self.src, text=True, capture_output=True)
+        self.assertNotEqual(bad.returncode, 0)
+        # Drifted anchor must fail and leave checkout clean
+        orig_tcu = (self.src / 'build/lib/tsconfigUtils.ts').read_text()
+        put(self.src / 'build/lib/tsconfigUtils.ts', 'export const drifted = 1;\n')
+        command('git', 'add', 'build/lib/tsconfigUtils.ts', cwd=self.src)
+        command('git', '-c', 'user.name=Fixture', '-c', 'user.email=test@example.invalid',
+                'commit', '-qm', 'drift', cwd=self.src)
+        drifted = subprocess.run(['node', opt_js, 'apply', 'draft_a+step1'], cwd=self.src, text=True, capture_output=True)
+        self.assertNotEqual(drifted.returncode, 0)
+        self.assertFalse((self.src / '.git/hobl_vscode_opt.json').exists())
+        self.assertEqual(command('git', 'status', '--porcelain', '-uno', cwd=self.src), '')
+        put(self.src / 'build/lib/tsconfigUtils.ts', orig_tcu)
+        # Hash comparison: identical pass, 1-byte diff fails step1, sourcemap-only diff passes step2 but code diff fails step2
+        put(self.src / 'out/a.js', 'export const x = 1;\n//# sourceMappingURL=data:application/json;base64,AAA\n')
+        subprocess.check_call(['node', opt_js, 'hash_out', str(self.data / 'h_stock.json')], cwd=self.src)
+        subprocess.check_call(['node', opt_js, 'hash_out', str(self.data / 'h_same.json')], cwd=self.src)
+        subprocess.check_call(['node', opt_js, 'compare_hashes', str(self.data / 'h_stock.json'), str(self.data / 'h_same.json'), str(self.data / 'd1.json'), 'step1'], cwd=self.src)
+        put(self.src / 'out/a.js', 'export const x = 1;\n//# sourceMappingURL=data:application/json;base64,BBB\n')
+        subprocess.check_call(['node', opt_js, 'hash_out', str(self.data / 'h_sm.json')], cwd=self.src)
+        r_s1 = subprocess.run(['node', opt_js, 'compare_hashes', str(self.data / 'h_stock.json'), str(self.data / 'h_sm.json'), str(self.data / 'd2.json'), 'step1'], cwd=self.src, capture_output=True, text=True)
+        self.assertNotEqual(r_s1.returncode, 0)
+        r_s2 = subprocess.run(['node', opt_js, 'compare_hashes', str(self.data / 'h_stock.json'), str(self.data / 'h_sm.json'), str(self.data / 'd3.json'), 'step2'], cwd=self.src, capture_output=True, text=True)
+        self.assertEqual(r_s2.returncode, 0, r_s2.stdout + r_s2.stderr)
+        put(self.src / 'out/a.js', 'export const x = 2;\n//# sourceMappingURL=data:application/json;base64,BBB\n')
+        subprocess.check_call(['node', opt_js, 'hash_out', str(self.data / 'h_code.json')], cwd=self.src)
+        r_s2_bad = subprocess.run(['node', opt_js, 'compare_hashes', str(self.data / 'h_stock.json'), str(self.data / 'h_code.json'), str(self.data / 'd4.json'), 'step2'], cwd=self.src, capture_output=True, text=True)
+        self.assertNotEqual(r_s2_bad.returncode, 0)
+
+    def exercise_opt_runner(self, mac):
+        self.helper_source = (HELPERS / 'benchmark.cjs').read_text()
+        self.fixture(mac)
+        self.setup_opt_sources()
+        # Extend fake npm to handle `npm run gulp monaco-typecheck`
+        monaco_js = (
+            "const fs = require('node:fs');\n"
+            "const editor = fs.readFileSync('build/gulpfile.editor.ts', 'utf8');\n"
+            "if (!editor.includes('_hoblTs6TscPath')) { console.error('SyntaxError'); process.exit(1); }\n"
+            "const src = fs.readFileSync('src/vs/base/common/strings.ts', 'utf8');\n"
+            "if (src.includes('__hoblMonacoNegTest')) { console.error('error TS2322: monaco-typecheck failed'); process.exit(2); }\n"
+            "console.log('monaco-typecheck ok');\n"
+        )
+        put(self.tools / 'monaco.cjs', monaco_js)
+        if mac:
+            put(self.tools / 'npm', (
+                '#!/bin/sh\n'
+                'if [ "$1" = --version ]; then echo 11.16.0; exit 0; fi\n'
+                f'if [ "$2" = gulp ] && [ "$3" = monaco-typecheck ]; then exec node "{self.tools.as_posix()}/monaco.cjs"; fi\n'
+                f'exec node "{self.tools.as_posix()}/compile.cjs"\n'
+            ))
+        else:
+            put(self.tools / 'npm.cmd', (
+                '@echo off\n'
+                'if "%1"=="--version" (\n'
+                '  echo 11.16.0\n'
+                '  exit /b 0\n'
+                ')\n'
+                'if "%2"=="gulp" if "%3"=="monaco-typecheck" goto :monaco\n'
+                'node "%~dp0compile.cjs"\n'
+                'exit /b %ERRORLEVEL%\n'
+                ':monaco\n'
+                'node "%~dp0monaco.cjs"\n'
+                'exit /b %ERRORLEVEL%\n'
+            ))
+        script = self.helper_source.replace('counts.out > 1000', 'counts.out > 10').replace(REV, self.head).replace('v24.18.0', self.version)
+        put(self.helpers / 'benchmark.cjs', script)
+
+        def call_runner(loop, diag='none', opt='none', fault=''):
+            args = ([self.shell, self.script.as_posix(), str(loop), 'clean', diag, opt] if mac else
+                    ['pwsh', '-NoProfile', '-File', self.script, '-Loop', str(loop), '-Mode', 'clean', '-Diagnostic', diag, '-Opt', opt])
+            return subprocess.run(args, env=dict(self.env, FAULT=fault), text=True, capture_output=True, timeout=60)
+
+        # 1. Normal opt=draft_a+step1 timing loop
+        r1 = call_runner(1, 'none', 'draft_a+step1')
+        self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
+        self.assertEqual(command('git', 'status', '--porcelain', '-uno', cwd=self.src), '')
+        self.assertFalse((self.src / '.git/hobl_vscode_opt.json').exists())
+
+        # 2. verify_opt with draft_a+step1 (Stock vs Candidate SHA-256 + positive/negative monaco check)
+        r2 = call_runner(2, 'verify_opt', 'draft_a+step1')
+        self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
+        diffs = list(self.data.glob('*_2_clean_*_opt_diff.json'))
+        self.assertEqual(len(diffs), 1)
+        diff_data = json.loads(diffs[0].read_text())
+        self.assertEqual(diff_data['changedCount'], 0)
+        self.assertEqual(diff_data['totalStock'], diff_data['identical'])
+        self.assertEqual(command('git', 'status', '--porcelain', '-uno', cwd=self.src), '')
+
+        # 3. Compile failure while opt=step1 applied MUST still restore checkout cleanly
+        r3 = call_runner(3, 'none', 'step1', fault='missing')
+        self.assertNotEqual(r3.returncode, 0)
+        self.assertEqual(command('git', 'status', '--porcelain', '-uno', cwd=self.src), '')
+        self.assertFalse((self.src / '.git/hobl_vscode_opt.json').exists())
+
+        # 4. Invalid verify_opt + opt=none must fail
+        r4 = call_runner(4, 'verify_opt', 'none')
+        self.assertNotEqual(r4.returncode, 0)
+
+        rows = list(csv.DictReader(self.iterations.read_text().splitlines(), delimiter='\t'))
+        self.assertEqual([r['opt'] for r in rows], ['draft_a+step1', 'draft_a+step1', 'step1', 'none'])
+        self.assertEqual([r['status'] for r in rows], ['pass', 'pass', 'fail', 'fail'])
+
+    @unittest.skipUnless(os.name == 'nt', 'requires Windows PowerShell 7')
+    def test_windows_opt_ab_and_verify(self):
+        self.exercise_opt_runner(False)
+
+    def test_mac_shell_opt_ab_and_verify(self):
+        self.exercise_opt_runner(True)
+
 
 if __name__ == '__main__':
     unittest.main()

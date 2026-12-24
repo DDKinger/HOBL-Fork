@@ -62,6 +62,36 @@ set, with a journal for teardown recovery. Check `*_run.log` for idle WPR,
 same-boot evidence and restoration after **every** loop. Ordinary runs default
 to `layout=default exclusions=0`.
 
+### Controlled optimization A/B switches (`opt` and `diagnostic=verify_opt`)
+
+Both Windows (`vscode:opt=<value>`) and macOS (`mac_vscode:opt=<value>`) accept
+reversible, per-loop build-script patches applied outside timing and restored via
+a write-ahead journal (`.git/hobl_vscode_opt.json`) in `finally` / `trap` and
+teardown:
+
+- `none` (default): unmodified VS Code `1.132.0` (`df53daab`).
+- `draft_a`: fixes `build/gulpfile.editor.ts` `monaco-typecheck` to resolve the
+  real `typescript` (`@typescript/typescript6`) `bin/tsc6` entrypoint via
+  `createRequire`, launch via `process.execPath`, capture `stderr`, and reject
+  non-zero exit codes/signals on `close`.
+- `step1`: eliminates synchronous pre-emit blocking and dead work in `compile-src`
+  (start `spawnTsgo` immediately; run non-watch `MonacoGenerator` in a worker
+  thread reusing a single `ts.LanguageService`; skip `util.loadSourcemaps()` and
+  redundant full-tree `ts.parseJsonConfigFileContent()` / per-file
+  `ts.getOutputFileNames()` under `transpileOnly && transpileWithEsbuild`).
+  Preserves 100% SHA-256 byte-identical `out/` outputs.
+- `draft_a+step1`: combines `draft_a` and `step1` for work-matched A/B timing.
+- `step2` / `draft_a+step2`: optional isolated cell replacing dev `compile-src`
+  single-file `gulp.src` → `esbuild.transform()` → `gulp.dest` with native
+  multi-threaded `esbuild.build({ bundle: false, outdir, outbase })` plus
+  concurrent non-TS asset copy.
+
+Run `diagnostic=verify_opt` (clean mode, `opt != none`, non-timing) before formal
+A/B timing to run back-to-back Stock vs Candidate builds, assert SHA-256 output
+equivalence across all `out/` files (`*_opt_diff.json`), and (when `draft_a` is
+included) run positive and negative type-error propagation checks for
+`monaco-typecheck`.
+
 ### Timing and verification
 
 - `clean` removes generated client, extension, media, TypeScript build info and Copilot

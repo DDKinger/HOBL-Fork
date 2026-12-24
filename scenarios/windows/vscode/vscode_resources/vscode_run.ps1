@@ -3,9 +3,10 @@ param(
     [string]$LogFile = '',
     [ValidateRange(1, 2147483647)][int]$Loop = 1,
     [ValidateSet('clean', 'incremental')][string]$Mode = 'clean',
-    [ValidateSet('none', 'etw', 'outputs')][string]$Diagnostic = 'none',
+    [ValidateSet('none', 'etw', 'outputs', 'verify_opt')][string]$Diagnostic = 'none',
     [ValidateSet('default', 'C', 'D')][string]$Layout = 'default',
-    [ValidateSet(0, 1)][int]$Exclusions = 0
+    [ValidateSet(0, 1)][int]$Exclusions = 0,
+    [ValidateSet('none', 'draft_a', 'step1', 'draft_a+step1', 'step2', 'draft_a+step2')][string]$Opt = 'none'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -21,6 +22,7 @@ $timestamp = [DateTime]::UtcNow.ToString('o')
 $elapsed = $detail = ''
 $code = 1
 $edited = $false
+$optApplied = $false
 $recording = $false
 
 function Log([string]$message) {
@@ -28,10 +30,18 @@ function Log([string]$message) {
     Add-Content -LiteralPath $LogFile -Value $message -Encoding utf8
 }
 
-function Check-Benchmark([string]$action) {
-    & $node "$helpers\benchmark.cjs" $action $prefix $Mode $arch $npmVersion 2>&1 |
+function Check-Benchmark([string]$action, [string]$extra = '') {
+    $bmArgs = @("$helpers\benchmark.cjs", $action, $prefix, $Mode, $arch, $npmVersion)
+    if ($extra) { $bmArgs += $extra }
+    & $node @bmArgs 2>&1 |
         ForEach-Object { Log "$_" }
     if ($LASTEXITCODE -ne 0) { throw "Benchmark $action failed; see $LogFile" }
+}
+
+function Invoke-OptPatch([string[]]$patchArgs) {
+    & $node "$helpers\opt_patches.cjs" @patchArgs 2>&1 |
+        ForEach-Object { Log "$_" }
+    if ($LASTEXITCODE -ne 0) { throw "Opt patch $($patchArgs[0]) failed; see $LogFile" }
 }
 
 function Write-RunPhaseMarker([string]$marker) {
@@ -39,24 +49,27 @@ function Write-RunPhaseMarker([string]$marker) {
 }
 
 try {
-    Log "loop=$Loop mode=$Mode timestamp=$timestamp"
+    Log "loop=$Loop mode=$Mode opt=$Opt timestamp=$timestamp"
     if (($Layout -eq 'default' -and $Exclusions) -or
-        ($Layout -ne 'default' -and ($Mode -ne 'clean' -or $Diagnostic -ne 'none'))) {
-        throw 'Invalid P4 layout and profiling combination'
+        ($Layout -ne 'default' -and ($Mode -ne 'clean' -or $Diagnostic -eq 'etw')) -or
+        ($Diagnostic -eq 'verify_opt' -and ($Opt -eq 'none' -or $Mode -ne 'clean'))) {
+        throw 'Invalid layout, diagnostic, and opt combination'
     }
     if ($Diagnostic -ne 'none') {
         Log "DIAGNOSTIC ONLY: $Diagnostic"
         if ($Diagnostic -eq 'outputs') { $env:HOBL_OUTPUT_HASHES = '1' }
-        Log "boot=$((Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToUniversalTime().ToString('o'))"
-        foreach ($volume in Get-Volume | Where-Object { $_.DriveLetter -and $_.DriveType -eq 'Fixed' }) {
-            $letter = "$($volume.DriveLetter):"
-            Log "$letter filesystem=$($volume.FileSystem) free=$($volume.SizeRemaining)"
-            if ($volume.FileSystem -eq 'ReFS') {
-                fsutil devdrv query $letter 2>&1 | ForEach-Object { Log "$_" }
+        if ($Diagnostic -in 'etw', 'outputs') {
+            Log "boot=$((Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToUniversalTime().ToString('o'))"
+            foreach ($volume in Get-Volume | Where-Object { $_.DriveLetter -and $_.DriveType -eq 'Fixed' }) {
+                $letter = "$($volume.DriveLetter):"
+                Log "$letter filesystem=$($volume.FileSystem) free=$($volume.SizeRemaining)"
+                if ($volume.FileSystem -eq 'ReFS') {
+                    fsutil devdrv query $letter 2>&1 | ForEach-Object { Log "$_" }
+                }
+                fltmc instances -v $letter 2>&1 | ForEach-Object { Log "$_" }
             }
-            fltmc instances -v $letter 2>&1 | ForEach-Object { Log "$_" }
+            Log "Defender realtime=$((Get-MpComputerStatus).RealTimeProtectionEnabled) paths=$(@((Get-MpPreference).ExclusionPath | Where-Object { $_ }).Count)"
         }
-        Log "Defender realtime=$((Get-MpComputerStatus).RealTimeProtectionEnabled) paths=$(@((Get-MpPreference).ExclusionPath | Where-Object { $_ }).Count)"
     }
     Set-Content -LiteralPath "${prefix}_build.log" -Value '' -NoNewline
     if (Test-Path -LiteralPath $metrics) { Remove-Item -LiteralPath $metrics }
@@ -91,6 +104,7 @@ public sealed class HoblRunPhaseProvider : EventSource
         . "$PSScriptRoot\vscode_layout.ps1"
         Initialize-BuildLayout $Layout
     }
+    Invoke-OptPatch @('restore')
     Check-Benchmark prepare
     $env:npm_config_offline = 'true'
     $env:npm_config_update_notifier = 'false'
@@ -98,6 +112,22 @@ public sealed class HoblRunPhaseProvider : EventSource
     $env:TSX_DISABLE_CACHE = '1'
     # NODE_OPTIONS treats backslashes within double quotes as escape characters.
     $guard = (Resolve-Path "$helpers\offline.cjs").Path.Replace('\', '/')
+    if ($Diagnostic -eq 'verify_opt') {
+        Log "VERIFY_OPT: running stock reference compile before opt=$Opt"
+        $env:HOBL_NETWORK_LOG = "${prefix}_stock_network.log"
+        $env:NODE_OPTIONS = "--require=`"$guard`""
+        & $npm run compile *> "${prefix}_stock.log"
+        $stockCode = $LASTEXITCODE
+        $env:NODE_OPTIONS = ''
+        if ($stockCode -ne 0) { $code = $stockCode; throw "Stock reference compile failed ($code)" }
+        Check-Benchmark verify stock
+        Invoke-OptPatch @('hash_out', "${prefix}_stock_hashes.json")
+        Check-Benchmark prepare
+    }
+    if ($Opt -ne 'none') {
+        Invoke-OptPatch @('apply', $Opt, $prefix)
+        $optApplied = $true
+    }
     if ($Mode -eq 'incremental') {
         $env:HOBL_NETWORK_LOG = "${prefix}_seed_network.log"
         $env:NODE_OPTIONS = "--require=`"$guard`""
@@ -143,13 +173,23 @@ public sealed class HoblRunPhaseProvider : EventSource
     $env:NODE_OPTIONS = ''
     $elapsed = $timer.Elapsed.TotalSeconds.ToString('F3', [Globalization.CultureInfo]::InvariantCulture)
     Log "Build exit=$buildCode wall=${elapsed}s"
-    if ($buildCode -ne 0) { $code = $buildCode; throw "npm run compile failed ($code)" }
     if ($edited) {
         Check-Benchmark restore
         $edited = $false
     }
+    if ($optApplied) {
+        Invoke-OptPatch @('restore')
+        $optApplied = $false
+    }
+    if ($buildCode -ne 0) { $code = $buildCode; throw "npm run compile failed ($code)" }
     Check-Benchmark verify
-    if ($Diagnostic -ne 'none' -and $Loop -eq 1) {
+    if ($Diagnostic -eq 'verify_opt') {
+        Invoke-OptPatch @('hash_out', "${prefix}_opt_hashes.json")
+        Invoke-OptPatch @('compare_hashes', "${prefix}_stock_hashes.json", "${prefix}_opt_hashes.json", "${prefix}_opt_diff.json", $Opt)
+        if ($Opt -like '*draft_a*') {
+            Invoke-OptPatch @('verify_monaco', $prefix, $npm)
+        }
+    } elseif ($Diagnostic -ne 'none' -and $Loop -eq 1) {
         & $node ./node_modules/.bin/tsc6 -p ./src/tsconfig.monaco.json --noEmit *> "${prefix}_monaco.log"
         Log "Separate Monaco command exit=$LASTEXITCODE"
     }
@@ -167,12 +207,15 @@ public sealed class HoblRunPhaseProvider : EventSource
     if ($edited) {
         try { Check-Benchmark restore } catch { $detail += '; source restore failed'; $code = 1 }
     }
+    if ($optApplied) {
+        try { Invoke-OptPatch @('restore') } catch { $detail += '; opt restore failed'; $code = 1 }
+    }
     $status = if ($code -eq 0) { 'pass' } else { 'fail' }
     if (!(Test-Path -LiteralPath $iterations)) {
-        "loop`tmode`tstatus`texit_code`twall_s`tuser_s`tsys_s`tcputime_s`ttimestamp_utc`tlog_prefix`terror" |
+        "loop`tmode`tstatus`texit_code`twall_s`tuser_s`tsys_s`tcputime_s`ttimestamp_utc`tlog_prefix`terror`topt" |
             Set-Content -LiteralPath $iterations -Encoding utf8
     }
-    "$Loop`t$Mode`t$status`t$code`t$elapsed`t`t`t`t$timestamp`t$prefix`t$detail" |
+    "$Loop`t$Mode`t$status`t$code`t$elapsed`t`t`t`t$timestamp`t$prefix`t$detail`t$Opt" |
         Add-Content -LiteralPath $iterations -Encoding utf8
 }
 exit $code

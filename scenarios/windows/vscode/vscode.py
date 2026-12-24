@@ -19,9 +19,10 @@ class Vscode(scenarios.app_scenario.Scenario):
     # Set default parameters
     Params.setDefault(module, 'loops', '1')
     Params.setDefault(module, 'mode', 'clean', valOptions=['clean', 'incremental'])
-    Params.setDefault(module, 'diagnostic', 'none', valOptions=['none', 'etw', 'outputs'])
+    Params.setDefault(module, 'diagnostic', 'none', valOptions=['none', 'etw', 'outputs', 'verify_opt'])
     Params.setDefault(module, 'layout', 'default', valOptions=['default', 'C', 'D'])
     Params.setDefault(module, 'exclusions', '0', valOptions=['0', '1'])
+    Params.setDefault(module, 'opt', 'none', valOptions=['none', 'draft_a', 'step1', 'draft_a+step1', 'step2', 'draft_a+step2'])
 
 
     def setUp(self):
@@ -30,16 +31,21 @@ class Vscode(scenarios.app_scenario.Scenario):
         self.loops = Params.get(self.module, 'loops')
         self.mode = Params.get(self.module, 'mode')
         self.diagnostic = Params.get(self.module, 'diagnostic')
-        if self.diagnostic not in ('none', 'etw', 'outputs'):
+        if self.diagnostic not in ('none', 'etw', 'outputs', 'verify_opt'):
             raise ValueError("Invalid diagnostic")
         self.layout = Params.get(self.module, 'layout')
         self.exclusions = Params.get(self.module, 'exclusions')
+        self.opt = Params.get(self.module, 'opt')
+        if self.opt not in ('none', 'draft_a', 'step1', 'draft_a+step1', 'step2', 'draft_a+step2'):
+            raise ValueError("Invalid opt")
         if self.layout not in ('default', 'C', 'D') or self.exclusions not in ('0', '1'):
             raise ValueError("Invalid P4 layout")
-        if self.layout != 'default' and (self.diagnostic != 'none' or self.mode != 'clean'):
-            raise ValueError("Explicit layout requires untraced clean runs")
+        if self.layout != 'default' and (self.diagnostic == 'etw' or self.mode != 'clean'):
+            raise ValueError("Explicit layout requires clean runs without ETW")
         if self.layout == 'default' and self.exclusions != '0':
             raise ValueError("Temporary exclusions require a dedicated P4 layout")
+        if self.diagnostic == 'verify_opt' and (self.opt == 'none' or self.mode != 'clean'):
+            raise ValueError("diagnostic=verify_opt requires clean mode and opt != none")
         if int(self.loops) < 1 or self.mode not in ('clean', 'incremental'):
             raise ValueError("Expected positive loops and mode=clean or incremental")
 
@@ -69,7 +75,7 @@ class Vscode(scenarios.app_scenario.Scenario):
         for i in range(int(self.loops)):
             logging.info(f"Running loop {i + 1}")
             args = (f"{self.target}\\{self.module}_run.ps1 -Loop {i + 1} -Mode {self.mode} "
-                    f"-Diagnostic {self.diagnostic} -Layout {self.layout} -Exclusions {self.exclusions}")
+                    f"-Diagnostic {self.diagnostic} -Layout {self.layout} -Exclusions {self.exclusions} -Opt {self.opt}")
             self._call(["pwsh", args], timeout=3600)
 
 

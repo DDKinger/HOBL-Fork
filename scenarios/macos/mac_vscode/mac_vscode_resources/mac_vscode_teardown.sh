@@ -23,6 +23,11 @@ fi
 
 cd "$VSCODE_DIR" || { log " ERROR - Failed to change to $VSCODE_DIR"; exit 1; }
 
+if [ -f "$BIN_DIR/vscode_benchmark/opt_patches.cjs" ] && [ -f ".git/hobl_vscode_opt.json" ]; then
+    export PATH="/usr/local/bin:$PATH"
+    node "$BIN_DIR/vscode_benchmark/opt_patches.cjs" restore >> "$LOG_FILE" 2>&1 || { log " ERROR - Opt patch restore failed"; exit 1; }
+fi
+
 # Only clean build outputs that the run script recreates.
 # Do NOT remove node_modules — it is installed during prep and must persist across runs.
 log "-- Cleaning VS Code build artifacts"

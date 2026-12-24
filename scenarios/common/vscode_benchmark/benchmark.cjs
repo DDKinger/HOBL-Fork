@@ -11,7 +11,7 @@ const { gzipSync } = require('node:zlib');
 const assert = require('node:assert/strict');
 
 const revision = 'df53daabb18cd157bdb08c7f01c34df936cf12f4';
-const [action, prefix, mode, arch, npmVersion] = process.argv.slice(2);
+const [action, prefix, mode, arch, npmVersion, extraPhase] = process.argv.slice(2);
 const git = (...args) => execFileSync('git', args, { encoding: 'utf8', maxBuffer: 16 << 20 }).trimEnd();
 const sha256 = value => createHash('sha256').update(value).digest('hex');
 const read = file => fs.readFileSync(file, 'utf8');
@@ -183,8 +183,8 @@ function prepare() {
     console.log(`Removed ${before.targets.length} artifact paths; clean-output precondition verified`);
 }
 
-function verify(seed) {
-    const phase = seed ? 'seed' : 'build';
+function verify(seed, phaseOverride) {
+    const phase = phaseOverride || (seed ? 'seed' : 'build');
     const log = stripVTControlCharacters(read(`${prefix}_${phase}.log`));
     const network = read(`${prefix}_${phase}_network.log`);
     const nodes = network.match(/^node .*$/gm) || [];
@@ -247,7 +247,7 @@ switch (action) {
         break;
     }
     case 'verify':
-        verify(false);
+        verify(false, extraPhase);
         break;
     default:
         throw new Error(`Unknown benchmark action: ${action}`);

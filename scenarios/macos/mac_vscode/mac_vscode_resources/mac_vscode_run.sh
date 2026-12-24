@@ -7,8 +7,12 @@ BIN_DIR=/Users/Shared/hobl_bin
 HELPERS="$BIN_DIR/vscode_benchmark"
 LOOP=${1:-1}
 MODE=${2:-clean}
+DIAG=${3:-none}
+OPT=${4:-none}
 case "$LOOP" in ''|*[!0-9]*|0) exit 1 ;; esac
 case "$MODE" in clean|incremental) ;; *) exit 1 ;; esac
+case "$DIAG" in none|cpu|outputs|verify_opt) ;; *) exit 1 ;; esac
+case "$OPT" in none|draft_a|step1|draft_a+step1|step2|draft_a+step2) ;; *) exit 1 ;; esac
 PREFIX="$LOG_DIR/mac_vscode_${LOOP}_${MODE}_$$"
 LOG_FILE="${PREFIX}_run.log"
 BUILD_LOG="${PREFIX}_build.log"
@@ -17,6 +21,7 @@ METRICS="$LOG_DIR/mac_vscode_results.csv"
 ITERATIONS="$LOG_DIR/mac_vscode_iterations.tsv"
 TIMESTAMP=$(date -u '+%Y-%m-%dT%H:%M:%SZ') || exit 1
 EDITED=0
+OPT_APPLIED=0
 DETAIL=""
 REAL="" USER_S="" SYS_S="" CPU=""
 
@@ -32,7 +37,16 @@ fail() {
 }
 
 benchmark() {
-    "$NODE" "$HELPERS/benchmark.cjs" "$1" "$PREFIX" "$MODE" "$ARCH" "$NPM_VERSION" >> "$LOG_FILE" 2>&1
+    local action=$1 extra=${2:-}
+    if [ -n "$extra" ]; then
+        "$NODE" "$HELPERS/benchmark.cjs" "$action" "$PREFIX" "$MODE" "$ARCH" "$NPM_VERSION" "$extra" >> "$LOG_FILE" 2>&1
+    else
+        "$NODE" "$HELPERS/benchmark.cjs" "$action" "$PREFIX" "$MODE" "$ARCH" "$NPM_VERSION" >> "$LOG_FILE" 2>&1
+    fi
+}
+
+opt_patch() {
+    "$NODE" "$HELPERS/opt_patches.cjs" "$@" >> "$LOG_FILE" 2>&1
 }
 
 finish() {
@@ -42,12 +56,16 @@ finish() {
         DETAIL="$DETAIL; source restore failed"
         rc=1
     fi
+    if [ "$OPT_APPLIED" = 1 ] && ! opt_patch restore; then
+        DETAIL="$DETAIL; opt restore failed"
+        rc=1
+    fi
     if [ "$rc" = 0 ]; then result=pass; fi
     if [ ! -e "$ITERATIONS" ]; then
-        printf 'loop\tmode\tstatus\texit_code\twall_s\tuser_s\tsys_s\tcputime_s\ttimestamp_utc\tlog_prefix\terror\n' > "$ITERATIONS" || exit 1
+        printf 'loop\tmode\tstatus\texit_code\twall_s\tuser_s\tsys_s\tcputime_s\ttimestamp_utc\tlog_prefix\terror\topt\n' > "$ITERATIONS" || exit 1
     fi
-    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
-        "$LOOP" "$MODE" "$result" "$rc" "$REAL" "$USER_S" "$SYS_S" "$CPU" "$TIMESTAMP" "$PREFIX" "$DETAIL" >> "$ITERATIONS" || exit 1
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+        "$LOOP" "$MODE" "$result" "$rc" "$REAL" "$USER_S" "$SYS_S" "$CPU" "$TIMESTAMP" "$PREFIX" "$DETAIL" "$OPT" >> "$ITERATIONS" || exit 1
     exit "$rc"
 }
 trap finish EXIT
@@ -66,7 +84,13 @@ parse_time_output() {
     [ -n "$REAL" ] && [ -n "$USER_S" ] && [ -n "$SYS_S" ] && [ -n "$CPU" ]
 }
 
-log "loop=$LOOP mode=$MODE timestamp=$TIMESTAMP"
+log "loop=$LOOP mode=$MODE opt=$OPT timestamp=$TIMESTAMP"
+if [ "$DIAG" = verify_opt ] && { [ "$OPT" = none ] || [ "$MODE" != clean ]; }; then
+    fail "diagnostic=verify_opt requires clean mode and opt != none"
+fi
+if [ "$DIAG" = outputs ]; then
+    export HOBL_OUTPUT_HASHES=1
+fi
 : > "$BUILD_LOG" || fail "Cannot create build log"
 rm -f "$METRICS" || fail "Cannot clear previous metrics"
 source "$HOME/.zprofile" || fail "Cannot load profile"
@@ -80,9 +104,22 @@ if [ "$ARCH" = x86_64 ]; then ARCH=x64; fi
 log "node=$NODE npm=$NPM version=$NPM_VERSION native=$ARCH"
 [ "$NODE" = /usr/local/bin/node ] && [ "$NPM" = /usr/local/bin/npm ] || fail "Expected the official Node.js package"
 cd "$BIN_DIR/vscode" || fail "Missing VS Code checkout"
+opt_patch restore || fail "Opt restore before prepare failed; see $LOG_FILE"
 benchmark prepare || fail "Benchmark prepare failed; see $LOG_FILE"
 export npm_config_offline=true npm_config_update_notifier=false NODE_DISABLE_COMPILE_CACHE=1 TSX_DISABLE_CACHE=1
 unset NODE_OPTIONS
+if [ "$DIAG" = verify_opt ]; then
+    log "VERIFY_OPT: running stock reference compile before opt=$OPT"
+    HOBL_NETWORK_LOG="${PREFIX}_stock_network.log" NODE_OPTIONS="--require=$HELPERS/offline.cjs" \
+        "$NPM" run compile > "${PREFIX}_stock.log" 2>&1 || fail "Stock reference compile failed" "$?"
+    benchmark verify stock || fail "Stock reference verification failed; see $LOG_FILE"
+    opt_patch hash_out "${PREFIX}_stock_hashes.json" || fail "Stock output hashing failed"
+    benchmark prepare || fail "Clean between stock and opt failed; see $LOG_FILE"
+fi
+if [ "$OPT" != none ]; then
+    opt_patch apply "$OPT" "$PREFIX" || fail "Opt patch apply failed; see $LOG_FILE"
+    OPT_APPLIED=1
+fi
 if [ "$MODE" = incremental ]; then
     HOBL_NETWORK_LOG="${PREFIX}_seed_network.log" NODE_OPTIONS="--require=$HELPERS/offline.cjs" \
         "$NPM" run compile > "${PREFIX}_seed.log" 2>&1 || fail "Untimed seed failed" "$?"
@@ -91,7 +128,7 @@ if [ "$MODE" = incremental ]; then
 fi
 
 profile_cmd=()
-if [ "${3:-none}" = cpu ]; then
+if [ "$DIAG" = cpu ]; then
     log "DIAGNOSTIC ONLY: process-tree CPU sampling"
     profile_cmd=(/usr/bin/python3 "$BIN_DIR/mac_vscode_resources/sample.py" "${PREFIX}_cpu.csv")
 fi
@@ -100,13 +137,26 @@ LC_ALL=C HOBL_NETWORK_LOG="${PREFIX}_build_network.log" NODE_OPTIONS="--require=
 BUILD_RC=$?
 parse_time_output || fail "Invalid /usr/bin/time output"
 log "Build exit=$BUILD_RC real=$REAL user=$USER_S sys=$SYS_S cputime=$CPU"
-[ "$BUILD_RC" = 0 ] || fail "npm run compile failed" "$BUILD_RC"
 if [ "$EDITED" = 1 ]; then
     benchmark restore || fail "Source restore failed"
     EDITED=0
 fi
+if [ "$OPT_APPLIED" = 1 ]; then
+    opt_patch restore || fail "Opt restore failed"
+    OPT_APPLIED=0
+fi
+[ "$BUILD_RC" = 0 ] || fail "npm run compile failed" "$BUILD_RC"
 benchmark verify || fail "Build verification failed; see $LOG_FILE"
-if [ "${3:-none}" = cpu ] && [ "$LOOP" = 1 ]; then
+if [ "$DIAG" = verify_opt ]; then
+    opt_patch hash_out "${PREFIX}_opt_hashes.json" || fail "Opt output hashing failed"
+    opt_patch compare_hashes "${PREFIX}_stock_hashes.json" "${PREFIX}_opt_hashes.json" "${PREFIX}_opt_diff.json" "$OPT" \
+        || fail "Opt output comparison failed; see $LOG_FILE"
+    case "$OPT" in
+        *draft_a*)
+            opt_patch verify_monaco "$PREFIX" "$NPM" || fail "Draft A Monaco verification failed; see $LOG_FILE"
+            ;;
+    esac
+elif [ "$DIAG" = cpu ] && [ "$LOOP" = 1 ]; then
     "$NODE" ./node_modules/.bin/tsc6 -p ./src/tsconfig.monaco.json --noEmit > "${PREFIX}_monaco.log" 2>&1
     log "Separate Monaco command exit=$?"
 fi
