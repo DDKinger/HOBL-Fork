@@ -55,8 +55,8 @@ public sealed class HoblRunPhaseProvider : EventSource
     $env:PYTHONHOME = "$env:USERPROFILE\.pyenv\pyenv-win\versions\$python"
     $env:PYTHON = (Get-Item "$env:PYTHONHOME\python.exe").FullName
     $env:PATH = "$env:PYTHONHOME;$env:PATH"
-    $node = (Get-Command node.exe -CommandType Application).Source
-    $npm = (Get-Command npm.cmd -CommandType Application).Source
+    $node = (Get-Command node.exe -CommandType Application -TotalCount 1).Source
+    $npm = (Get-Command npm.cmd -CommandType Application -TotalCount 1).Source
     $npmVersion = & $npm --version
     if ($LASTEXITCODE -ne 0) { throw 'npm --version failed' }
     Log "node=$node npm=$npm version=$npmVersion python=$env:PYTHON"
@@ -69,7 +69,8 @@ public sealed class HoblRunPhaseProvider : EventSource
     $env:npm_config_update_notifier = 'false'
     $env:NODE_DISABLE_COMPILE_CACHE = '1'
     $env:TSX_DISABLE_CACHE = '1'
-    $guard = (Resolve-Path "$helpers\offline.cjs").Path
+    # NODE_OPTIONS treats backslashes within double quotes as escape characters.
+    $guard = (Resolve-Path "$helpers\offline.cjs").Path.Replace('\', '/')
     if ($Mode -eq 'incremental') {
         $env:HOBL_NETWORK_LOG = "${prefix}_seed_network.log"
         $env:NODE_OPTIONS = "--require=`"$guard`""

@@ -7,6 +7,7 @@ const path = require('node:path');
 const { execFileSync } = require('node:child_process');
 const { createHash } = require('node:crypto');
 const { stripVTControlCharacters } = require('node:util');
+const { gzipSync } = require('node:zlib');
 const assert = require('node:assert/strict');
 
 const revision = 'df53daabb18cd157bdb08c7f01c34df936cf12f4';
@@ -32,6 +33,56 @@ function checkSource() {
     console.log(`git HEAD=${head} tracked status=${status || 'clean'}`);
     assert.equal(head, revision, 'Expected VS Code 1.132.0');
     assert.equal(status, '', 'Tracked checkout is dirty');
+}
+
+function nativeTools() {
+    const platform = `${process.platform}-${process.arch}`;
+    const packages = [
+        `node_modules/@typescript/typescript-${platform}`,
+        `build/node_modules/@esbuild/${platform}`,
+        `extensions/copilot/node_modules/@esbuild/${platform}`,
+    ];
+    for (const dir of packages) {
+        const pkg = JSON.parse(read(`${dir}/package.json`));
+        const binary = fs.readdirSync(dir, { recursive: true })
+            .find(file => /^(tsc|tsgo|esbuild)(\.exe)?$/.test(path.basename(file)));
+        assert(binary, `Missing native executable in ${dir}`);
+        const header = Buffer.alloc(4096);
+        const fd = fs.openSync(`${dir}/${binary}`, 'r');
+        try { fs.readSync(fd, header); } finally { fs.closeSync(fd); }
+        // The pinned npm platform packages contain thin PE / Mach-O binaries.
+        if (process.platform === 'win32') {
+            assert.equal(header.readUInt16LE(0), 0x5a4d);
+            assert.equal(header.readUInt16LE(header.readUInt32LE(0x3c) + 4), process.arch === 'arm64' ? 0xaa64 : 0x8664);
+        } else {
+            assert.equal(header.readUInt32LE(0), 0xfeedfacf);
+            assert.equal(header.readUInt32LE(4), process.arch === 'arm64' ? 0x100000c : 0x1000007);
+        }
+        console.log(`native ${dir}/${binary} ${pkg.version} ${process.arch}`);
+    }
+}
+
+// Full metadata for the first iteration catches writes *inside* dependency
+// trees, including paths Git collapses to node_modules/. Never follow symlinks.
+function inventory(label) {
+    if (!/^.*_1_(clean|incremental)_/.test(path.basename(prefix))) return;
+    const files = {};
+    function walk(base) {
+        for (const entry of fs.readdirSync(base || '.', { withFileTypes: true })) {
+            if (entry.name === '.git') continue;
+            const file = base ? `${base}/${entry.name}` : entry.name;
+            if (entry.isDirectory()) {
+                files[`${file}/`] = null;
+                walk(file);
+            } else {
+                const info = fs.lstatSync(file);
+                files[file] = [info.size, info.mtimeMs, info.ctimeMs];
+            }
+        }
+    }
+    walk('');
+    console.log(`inventory ${label}: ${Object.keys(files).length} paths`);
+    fs.writeFileSync(`${prefix}_${label}_files.json.gz`, gzipSync(JSON.stringify(files), { level: 1 }));
 }
 
 function dependencies() {
@@ -102,6 +153,7 @@ function prepare() {
     assert(['arm64', 'x64'].includes(arch) && process.arch === arch, 'Non-native Node architecture');
     checkSource();
     dependencies();
+    nativeTools();
     const before = artifacts();
     save('before', before);
     for (const file of before.targets) {
@@ -113,7 +165,9 @@ function prepare() {
     const cleaned = artifacts();
     save('clean', cleaned);
     assert.deepEqual(cleaned.targets, [], 'Cleanup left build artifacts');
+    for (const file of entries) assert(!fs.existsSync(file), `Stale entry: ${file}`);
     checkSource();
+    inventory('clean');
     console.log(`Removed ${before.targets.length} artifact paths; clean-output precondition verified`);
 }
 
@@ -134,6 +188,7 @@ function verify(seed) {
     assert.equal(copilot, 7);
     const counts = {};
     const after = artifacts();
+    inventory(phase);
     for (const file of after.targets) {
         counts[file] = fs.statSync(file).isDirectory()
             ? fs.readdirSync(file, { recursive: true, withFileTypes: true }).filter(item => item.isFile()).length : 1;
