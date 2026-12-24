@@ -25,7 +25,7 @@ check_status() {
 # Helper function to verify command exists
 check_command() {
     if command -v "$1" >/dev/null 2>&1; then
-        log "✓ $1 is available"
+        log "✓ $1 is available: $(command -v "$1")"
         return 0
     else
         log " ERROR - $1 is not available"
@@ -96,6 +96,8 @@ fi
 eval "$(/opt/homebrew/bin/brew shellenv)"
 
 # 3. Install Node.js 24.18.0
+# The official .pkg installs here, but non-login zsh may omit it.
+export PATH="/usr/local/bin:$PATH"
 log "-- Checking Node.js installation"
 NODE_VERSION="24.18.0"
 NODE_PACKAGE="node-v${NODE_VERSION}.pkg"
@@ -120,6 +122,7 @@ else
     hash -r
 fi
 check_command "node" || exit 1
+check_command "npm" || exit 1
 if [ "$(node --version)" != "v${NODE_VERSION}" ]; then
     log " ERROR - Node.js version is $(node --version), expected v${NODE_VERSION}"
     exit 1
@@ -152,6 +155,7 @@ if ! grep -q "pyenv init" ~/.zprofile 2>/dev/null; then
 fi
 
 source ~/.zprofile
+export PATH="/usr/local/bin:$PATH"
 check_command "pyenv" || exit 1
 
 log "-- Installing Python 3.12.10"

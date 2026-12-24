@@ -30,7 +30,7 @@ check_status() {
 # Helper function to verify command exists
 check_command() {
     if command -v "$1" >/dev/null 2>&1; then
-        log "✓ $1 is available"
+        log "✓ $1 is available: $(command -v "$1")"
         return 0
     else
         log " ERROR - $1 is not available"
@@ -81,6 +81,9 @@ else
     echo " ERROR - ~/.zprofile not found"
     exit 1
 fi
+
+# Use the official Node.js .pkg even in a fresh, non-login zsh.
+export PATH="/usr/local/bin:$PATH"
 
 # Verify required commands are available
 log "-- Verifying required commands"
