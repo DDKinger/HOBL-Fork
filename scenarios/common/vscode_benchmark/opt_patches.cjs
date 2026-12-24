@@ -425,6 +425,7 @@ async function _hoblBatchEmitDev(src: string, out: string, projectPath: string):
 \t\toutbase: srcRoot,
 \t\tbundle: false,
 \t\tformat: 'esm',
+\t\tplatform: 'neutral',
 \t\ttarget: [target],
 \t\tsourcemap: 'inline',
 \t\ttsconfigRaw: JSON.stringify({ compilerOptions: { ...cmdLine.options, module: undefined } }),
@@ -433,7 +434,10 @@ async function _hoblBatchEmitDev(src: string, out: string, projectPath: string):
 \t\t\t'dynamic-import': true,
 \t\t\t'class-field': true
 \t\t},
-\t\tlogLevel: 'warning'
+\t\tlogLevel: 'warning',
+\t\tlogOverride: {
+\t\t\t'unsupported-require-call': 'silent'
+\t\t}
 \t});
 
 \tconst copyJob = (async () => {
@@ -448,12 +452,12 @@ async function _hoblBatchEmitDev(src: string, out: string, projectPath: string):
 \t\t\t\tconst destPath = path.join(outRoot, path.relative(srcRoot, srcPath));
 \t\t\t\tconst isUtf8Test = /(\\/|\\\\)test(\\/|\\\\).*utf8/.test(srcPath);
 \t\t\t\tconst isRuntimeJs = srcPath.endsWith('.js') && !srcPath.includes('fixtures');
-\t\t\t\tif (!isUtf8Test && !isRuntimeJs) {
-\t\t\t\t\tawait fs.promises.copyFile(srcPath, destPath);
-\t\t\t\t\tcontinue;
-\t\t\t\t}
 \t\t\t\tlet buf: Buffer = await fs.promises.readFile(srcPath);
-\t\t\t\tif (isUtf8Test && !(buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf)) {
+\t\t\t\tconst hasBom = buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf;
+\t\t\t\t// Match vinyl-fs gulp.src() default removeBOM:true followed by $if(isUtf8Test, bom()).
+\t\t\t\tif (hasBom && !isUtf8Test) {
+\t\t\t\t\tbuf = buf.subarray(3);
+\t\t\t\t} else if (!hasBom && isUtf8Test) {
 \t\t\t\t\tbuf = Buffer.concat([_hoblUtf8Bom, buf]);
 \t\t\t\t}
 \t\t\t\tif (isRuntimeJs) {
@@ -687,29 +691,17 @@ function compareHashes(stockJsonPath, optJsonPath, diffJsonPath, opt) {
     }
 }
 
-function verifyMonaco(prefix, npmCmd) {
+function verifyMonaco(prefix) {
     assert(!fs.existsSync(JOURNAL), 'verify_monaco expects clean checkout before applying draft_a');
-    const runGulpMonaco = logPath => {
-        let res;
-        if (process.platform === 'win32') {
-            if (/\.(cmd|bat)$/i.test(npmCmd)) {
-                res = spawnSync('cmd.exe', ['/d', '/c', npmCmd, 'run', 'gulp', 'monaco-typecheck'], {
-                    encoding: 'utf8',
-                    maxBuffer: 16 << 20,
-                });
-            } else {
-                const sh = process.env.VSCODE_TEST_SHELL || 'sh';
-                res = spawnSync(sh, [npmCmd, 'run', 'gulp', 'monaco-typecheck'], {
-                    encoding: 'utf8',
-                    maxBuffer: 16 << 20,
-                });
-            }
-        } else {
-            res = spawnSync(npmCmd, ['run', 'gulp', 'monaco-typecheck'], {
-                encoding: 'utf8',
-                maxBuffer: 16 << 20,
-            });
-        }
+    // monacoTypecheckTask is exported by build/gulpfile.editor.ts and composed into `compile`,
+    // rather than registered as a standalone top-level gulp CLI task. Import and await it directly.
+    const runMonacoTask = logPath => {
+        const inline = "import { monacoTypecheckTask } from './build/gulpfile.editor.ts'; await monacoTypecheckTask();";
+        const res = spawnSync(
+            process.execPath,
+            ['--experimental-strip-types', '--input-type=module', '-e', inline],
+            { encoding: 'utf8', maxBuffer: 16 << 20 }
+        );
         const combined = `${res.stdout || ''}\n${res.stderr || ''}`;
         fs.writeFileSync(logPath, combined, 'utf8');
         return { status: res.status, combined };
@@ -718,14 +710,14 @@ function verifyMonaco(prefix, npmCmd) {
     let negApplied = false;
     try {
         apply('draft_a', '');
-        const pos = runGulpMonaco(`${prefix}_monaco_pos.log`);
+        const pos = runMonacoTask(`${prefix}_monaco_pos.log`);
         console.log(`verify_monaco positive exit=${pos.status}`);
         assert.equal(pos.status, 0, `Draft A positive monaco-typecheck failed (rc=${pos.status})`);
         assert(!/SyntaxError/i.test(pos.combined), 'Draft A positive run still hit SyntaxError');
 
         fs.appendFileSync(MONACO_NEG_FILE, MONACO_NEG_SNIPPET);
         negApplied = true;
-        const neg = runGulpMonaco(`${prefix}_monaco_neg.log`);
+        const neg = runMonacoTask(`${prefix}_monaco_neg.log`);
         console.log(`verify_monaco negative exit=${neg.status}`);
         assert.notEqual(neg.status, 0, 'Draft A negative monaco-typecheck must fail non-zero on injected type error');
         assert(/TS2322|monaco-typecheck failed/i.test(neg.combined), 'Draft A negative run missing expected diagnostic');

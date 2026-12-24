@@ -240,9 +240,26 @@ exit "$rc"
     def setup_opt_sources(self):
         """Seed minimal VS Code 1.132.0 anchor snippets matching all opt_patches.cjs transforms."""
         put(self.src / 'package.json', '{"type":"module"}\n')
+        put(self.src / 'node_modules/typescript/package.json', '{"name":"@typescript/typescript6","bin":{"tsc6":"bin/tsc6"}}\n')
+        put(self.src / 'node_modules/typescript/bin/tsc6', (
+            "const fs = require('node:fs');\n"
+            "const src = fs.readFileSync('src/vs/base/common/strings.ts', 'utf8');\n"
+            "if (src.includes('__hoblMonacoNegTest')) { console.error('src/vs/base/common/strings.ts(2,1): error TS2322: bad type'); process.exit(2); }\n"
+            "console.log('tsc6 ok');\n"
+        ))
+        put(self.src / 'build/lib/reporter.ts', (
+            "export function createReporter(_id?: string) {\n"
+            "\tconst r: any = (_m: string) => {};\n"
+            "\tr.end = () => ({ end() {} });\n"
+            "\treturn r;\n"
+            "}\n"
+        ))
         put(self.src / 'build/gulpfile.editor.ts', (
+            "import path from 'node:path';\n"
+            "import * as cp from 'node:child_process';\n"
             "import * as fs from 'fs';\n"
             "import { createReporter } from './lib/reporter.ts';\n"
+            "const root = path.dirname(import.meta.dirname);\n"
             "function createTscCompileTask(watch: boolean) {\n"
             "\treturn () => {\n"
             "\t\treturn new Promise((resolve, reject) => {\n"
@@ -254,8 +271,15 @@ exit "$rc"
             "\t\t\t\tcwd: path.join(import.meta.dirname, '..'),\n"
             "\t\t\t\t// stdio: [null, 'pipe', 'inherit']\n"
             "\t\t\t});\n"
+            "\t\t\tconst errors: string[] = [];\n"
+            "\t\t\tconst reporter = createReporter('monaco');\n"
+            "\t\t\tlet report: any;\n"
+            "\t\t\tconst magic = /[\\u001b\\u009b][[()#;?]*(?:[0-9]{1,4}(?:;[0-9]{0,4})*)?[0-9A-ORZcf-nqry=><]/g;\n"
             "\t\t\tchild.stdout.on('data', data => {\n"
-            "\t\t\t\tif (false) {\n"
+            "\t\t\t\tlet str = String(data).replace(magic, '').trim();\n"
+            "\t\t\t\tif (str.indexOf('Starting compilation') >= 0) {\n"
+            "\t\t\t\t\terrors.length = 0;\n"
+            "\t\t\t\t\treport = reporter.end(false);\n"
             "\t\t\t\t} else if (str.indexOf('Compilation complete') >= 0) {\n"
             "\t\t\t\t\t// @ts-ignore\n"
             "\t\t\t\t\treport.end();\n\n"
@@ -277,6 +301,7 @@ exit "$rc"
             "\t\t});\n"
             "\t};\n"
             "}\n"
+            "export const monacoTypecheckTask = createTscCompileTask(false);\n"
         ))
         put(self.src / 'build/lib/tsconfigUtils.ts', (
             "export function getTargetStringFromTsConfig(configFilePath: string): string {\n"
