@@ -6,10 +6,8 @@
 ##
 
 import logging
-import os
 import scenarios.app_scenario
 from parameters import Params
-import time
 
 class Vscode(scenarios.app_scenario.Scenario):
 
@@ -20,22 +18,26 @@ class Vscode(scenarios.app_scenario.Scenario):
 
     # Set default parameters
     Params.setDefault(module, 'loops', '1')
+    Params.setDefault(module, 'mode', 'clean', valOptions=['clean', 'incremental'])
 
 
     def setUp(self):
         # Get parameters
         self.platform = Params.get('global', 'platform')
         self.loops = Params.get(self.module, 'loops')
+        self.mode = Params.get(self.module, 'mode')
+        if int(self.loops) < 1 or self.mode not in ('clean', 'incremental'):
+            raise ValueError("Expected positive loops and mode=clean or incremental")
 
         self.target = f"{self.dut_exec_path}\\{self.resources}"
+        # The prep marker is shared by checkouts, but their runners need not be identical.
+        logging.info(f"Uploading test files to {self.target}")
+        self._upload(f"scenarios\\windows\\{self.module}\\{self.resources}", self.dut_exec_path)
+        self._upload("scenarios\\common\\vscode_benchmark", self.dut_exec_path)
 
         # Test if already set up
         if self.checkPrepStatus([self.module + self.prep_version]):
             logging.info("Preparing for first use.")
-
-            # Copy over resources to DUT
-            logging.info(f"Uploading test files to {self.target}")
-            self._upload(f"scenarios\\windows\\{self.module}\\{self.resources}", self.dut_exec_path)
 
             # Execute prep script
             logging.info("Executing prep, this may take 30-60 minutes...")
@@ -52,7 +54,7 @@ class Vscode(scenarios.app_scenario.Scenario):
     def runTest(self):
         for i in range(int(self.loops)):
             logging.info(f"Running loop {i + 1}")
-            self._call(["pwsh", f"{self.target}\\{self.module}_run.ps1"], timeout = 3600)
+            self._call(["pwsh", f"{self.target}\\{self.module}_run.ps1 -Loop {i + 1} -Mode {self.mode}"], timeout=3600)
 
 
     def tearDown(self):
