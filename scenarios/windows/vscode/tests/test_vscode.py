@@ -158,6 +158,10 @@ exit "$rc"
         if fault == 'cleanup':
             put(self.src / 'out/stale.js', 'old')
             script = script.replace('fs.rmSync(file,', 'if (file !== "out") fs.rmSync(file,')
+        elif fault == 'dirty':
+            put(self.src / EDIT, 'local change\n')
+        elif fault == 'arch':
+            script = script.replace('process.arch === arch', 'process.arch === "wrong-arch"')
         put(self.helpers / 'benchmark.cjs', script)
         args = ([self.shell, self.script.as_posix(), str(loop), mode] if self.mac else
                 ['pwsh', '-NoProfile', '-File', self.script, '-Loop', str(loop), '-Mode', mode])
@@ -168,6 +172,9 @@ exit "$rc"
         if result.returncode and not fault:
             details += logs[0].with_name(logs[0].name.replace('_run.log', '_build.log')).read_text()[:1200]
         self.assertEqual(result.returncode == 0, not fault, details)
+        if fault == 'dirty':
+            self.assertEqual((self.src / EDIT).read_text(), 'local change\n')
+            command('git', 'restore', '--', EDIT, cwd=self.src)
         self.assertEqual(command('git', 'status', '--porcelain', '-uno', cwd=self.src), '', details)
         self.assertEqual(len(list(self.data.glob(f'*_{loop}_{mode}_*_build.log'))), 1)
         if fault != 'iteration':
@@ -186,17 +193,26 @@ exit "$rc"
     def exercise(self, mac):
         self.helper_source = (HELPERS / 'benchmark.cjs').read_text()
         self.fixture(mac)
-        faults = ['', '', '', 'cleanup', 'missing', 'version', 'sha', 'network']
+        faults = ['', '', '', 'cleanup', 'missing', 'version', 'sha', 'network', 'dirty', 'arch']
         if mac:
             faults.extend(['empty', 'corrupt'])
         for index, fault in enumerate(faults, 1):
             details = self.run_loop(index, fault)
-            if fault == 'cleanup':
-                self.assertIn('Cleanup left build artifacts', details)
-            elif fault in ('empty', 'corrupt'):
-                self.assertIn('Invalid /usr/bin/time output', details)
+            if fault:
+                message = {
+                    'cleanup': 'Cleanup left build artifacts', 'missing': 'main.js',
+                    'version': 'v0.0.0', 'sha': 'Expected VS Code 1.132.0',
+                    'network': 'Network guard missing or blocked TCP',
+                    'dirty': 'Tracked checkout is dirty', 'arch': 'Non-native Node architecture',
+                    'empty': 'Invalid /usr/bin/time output', 'corrupt': 'Invalid /usr/bin/time output',
+                }[fault]
+                self.assertIn(message, details)
         for index, fault in enumerate(['', 'stale', 'compile'], len(faults) + 1):
-            self.run_loop(index, fault, 'incremental')
+            details = self.run_loop(index, fault, 'incremental')
+            if fault == 'stale':
+                self.assertIn('Stale build', details)
+            elif fault == 'compile':
+                self.assertIn('npm run compile failed', details)
         self.run_loop(index + 1, 'metrics')
         self.metrics.rmdir()
         self.iterations.rename(self.data / 'previous.tsv')
