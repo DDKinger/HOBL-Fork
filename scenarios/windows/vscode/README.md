@@ -37,6 +37,18 @@ Prep installs dependencies once; later runs require a clean tracked checkout at
 Windows requires PowerShell 7+; ARM64 uses Visual Studio Community. macOS uses zsh,
 the official `/usr/local/bin` Node package and the prep-time spdlog/fmt workaround.
 
+### P4 diagnostics (not timing results)
+
+Keep global tracing and `power_light` off. `vscode:diagnostic=etw vscode:loops=2`
+records the command with WPR CPU and antimalware events; loop 2 also records FileIO.
+`vscode:diagnostic=outputs vscode:mode=incremental` records `out/` timestamps and
+content hashes after both invocations. `mac_vscode:diagnostic=cpu` samples the
+`time` process tree with libproc every ~20 ms (`*_cpu.csv`; last observed totals,
+not including work after the last observation). All diagnostics also run a separate
+Monaco command after the first build to check its exit status. Default: `none`.
+
+### Timing and verification
+
 - `clean` removes generated client, extension, media, TypeScript build info and Copilot
   outputs (including the shared `extensions/out` web compiler output and the generated
   Copilot TypeScript plugin) **before** timing. Installed

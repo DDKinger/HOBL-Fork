@@ -90,8 +90,13 @@ if [ "$MODE" = incremental ]; then
     EDITED=1
 fi
 
+profile_cmd=()
+if [ "${3:-none}" = cpu ]; then
+    log "DIAGNOSTIC ONLY: process-tree CPU sampling"
+    profile_cmd=(/usr/bin/python3 "$BIN_DIR/mac_vscode_resources/sample.py" "${PREFIX}_cpu.csv")
+fi
 LC_ALL=C HOBL_NETWORK_LOG="${PREFIX}_build_network.log" NODE_OPTIONS="--require=$HELPERS/offline.cjs" \
-    /usr/bin/time -p -o "$TIME_LOG" "$NPM" run compile > "$BUILD_LOG" 2>&1
+    "${profile_cmd[@]}" /usr/bin/time -p -o "$TIME_LOG" "$NPM" run compile > "$BUILD_LOG" 2>&1
 BUILD_RC=$?
 parse_time_output || fail "Invalid /usr/bin/time output"
 log "Build exit=$BUILD_RC real=$REAL user=$USER_S sys=$SYS_S cputime=$CPU"
@@ -101,6 +106,10 @@ if [ "$EDITED" = 1 ]; then
     EDITED=0
 fi
 benchmark verify || fail "Build verification failed; see $LOG_FILE"
+if [ "${3:-none}" = cpu ] && [ "$LOOP" = 1 ]; then
+    "$NODE" ./node_modules/.bin/tsc6 -p ./src/tsconfig.monaco.json --noEmit > "${PREFIX}_monaco.log" 2>&1
+    log "Separate Monaco command exit=$?"
+fi
 printf 'scenario_runtime,%s\nbuild_real,%s\nbuild_user,%s\nbuild_sys,%s\nbuild_cputime,%s\n' \
     "$REAL" "$REAL" "$USER_S" "$SYS_S" "$CPU" > "$METRICS" || fail "Cannot write metrics"
 exit 0

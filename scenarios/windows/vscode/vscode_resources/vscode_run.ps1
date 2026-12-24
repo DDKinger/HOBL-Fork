@@ -2,7 +2,8 @@
 param(
     [string]$LogFile = '',
     [ValidateRange(1, 2147483647)][int]$Loop = 1,
-    [ValidateSet('clean', 'incremental')][string]$Mode = 'clean'
+    [ValidateSet('clean', 'incremental')][string]$Mode = 'clean',
+    [ValidateSet('none', 'etw', 'outputs')][string]$Diagnostic = 'none'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -18,6 +19,7 @@ $timestamp = [DateTime]::UtcNow.ToString('o')
 $elapsed = $detail = ''
 $code = 1
 $edited = $false
+$recording = $false
 
 function Log([string]$message) {
     Write-Host $message
@@ -36,6 +38,20 @@ function Write-RunPhaseMarker([string]$marker) {
 
 try {
     Log "loop=$Loop mode=$Mode timestamp=$timestamp"
+    if ($Diagnostic -ne 'none') {
+        Log "DIAGNOSTIC ONLY: $Diagnostic"
+        if ($Diagnostic -eq 'outputs') { $env:HOBL_OUTPUT_HASHES = '1' }
+        Log "boot=$((Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToUniversalTime().ToString('o'))"
+        foreach ($volume in Get-Volume | Where-Object { $_.DriveLetter -and $_.DriveType -eq 'Fixed' }) {
+            $letter = "$($volume.DriveLetter):"
+            Log "$letter filesystem=$($volume.FileSystem) free=$($volume.SizeRemaining)"
+            if ($volume.FileSystem -eq 'ReFS') {
+                fsutil devdrv query $letter 2>&1 | ForEach-Object { Log "$_" }
+            }
+            fltmc instances -v $letter 2>&1 | ForEach-Object { Log "$_" }
+        }
+        Log "Defender realtime=$((Get-MpComputerStatus).RealTimeProtectionEnabled) paths=$(@((Get-MpPreference).ExclusionPath | Where-Object { $_ }).Count)"
+    }
     Set-Content -LiteralPath "${prefix}_build.log" -Value '' -NoNewline
     if (Test-Path -LiteralPath $metrics) { Remove-Item -LiteralPath $metrics }
     Add-Type -TypeDefinition @"
@@ -82,6 +98,16 @@ public sealed class HoblRunPhaseProvider : EventSource
         $edited = $true
     }
 
+    if ($Diagnostic -eq 'etw') {
+        $status = wpr -status 2>&1 | Out-String
+        Log $status
+        if ($status -notmatch 'WPR is not recording') { throw 'Require idle WPR' }
+        $profiles = @('-start', 'CPU', '-start', "$PSScriptRoot\vscode.wprp!Build")
+        if ($Loop -gt 1) { $profiles += '-start', 'FileIO' }
+        wpr @profiles -filemode 2>&1 | ForEach-Object { Log "$_" }
+        if ($LASTEXITCODE -ne 0) { throw 'WPR start failed' }
+        $recording = $true
+    }
     $env:HOBL_NETWORK_LOG = "${prefix}_build_network.log"
     $env:NODE_OPTIONS = "--require=`"$guard`""
     Write-RunPhaseMarker 'phase.run_prep.end'
@@ -91,6 +117,12 @@ public sealed class HoblRunPhaseProvider : EventSource
     $timer.Stop()
     $buildCode = $LASTEXITCODE
     Write-RunPhaseMarker 'phase.run_build.end'
+    if ($recording) {
+        wpr -stop "${prefix}_build.etl" -skipPdbGen 2>&1 | ForEach-Object { Log "$_" }
+        if ($LASTEXITCODE -ne 0) { throw 'WPR stop failed' }
+        $recording = $false
+        wpr -status 2>&1 | ForEach-Object { Log "$_" }
+    }
     Write-RunPhaseMarker 'phase.run_results.start'
     $env:NODE_OPTIONS = ''
     $elapsed = $timer.Elapsed.TotalSeconds.ToString('F3', [Globalization.CultureInfo]::InvariantCulture)
@@ -101,6 +133,10 @@ public sealed class HoblRunPhaseProvider : EventSource
         $edited = $false
     }
     Check-Benchmark verify
+    if ($Diagnostic -ne 'none' -and $Loop -eq 1) {
+        & $node ./node_modules/.bin/tsc6 -p ./src/tsconfig.monaco.json --noEmit *> "${prefix}_monaco.log"
+        Log "Separate Monaco command exit=$LASTEXITCODE"
+    }
     $label = if ($arch -eq 'arm64') { 'ARM64' } else { 'x64' }
     @("scenario_runtime,$elapsed", "build_time,$elapsed", "architecture,$label") |
         Set-Content -LiteralPath $metrics -Encoding utf8
@@ -110,6 +146,7 @@ public sealed class HoblRunPhaseProvider : EventSource
     $detail = $_.Exception.Message -replace '[\r\n\t]', ' '
     Log "ERROR: $detail"
 } finally {
+    if ($recording) { wpr -cancel }
     $env:NODE_OPTIONS = ''
     if ($edited) {
         try { Check-Benchmark restore } catch { $detail += '; source restore failed'; $code = 1 }

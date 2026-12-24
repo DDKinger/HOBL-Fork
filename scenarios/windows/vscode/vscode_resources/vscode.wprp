@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<WindowsPerformanceRecorder Version="1.0">
+  <Profiles>
+    <EventCollector Id="User" Name="VSCode diagnostics">
+      <BufferSize Value="1024"/>
+      <Buffers Value="128"/>
+    </EventCollector>
+    <EventProvider Id="Engine" Name="0a002690-3839-4e3a-b3b6-96d8df868d99" Level="4"/>
+    <EventProvider Id="Filter" Name="cfeb0608-330e-4410-b00d-56d8da9986e6" Level="4"/>
+    <EventProvider Id="RTP" Name="8e92deef-5e17-413b-b927-59b2f06a3cfc" Level="4"/>
+    <EventProvider Id="Phases" Name="9f0f6e2e-8d06-4d2f-b8f5-6f1f2d5a1c01" Level="4"/>
+    <Profile Id="Build.Verbose.File" Name="Build" LoggingMode="File" DetailLevel="Verbose" Description="Build phases and protection">
+      <Collectors>
+        <EventCollectorId Value="User">
+          <EventProviders>
+            <EventProviderId Value="Engine"/>
+            <EventProviderId Value="Filter"/>
+            <EventProviderId Value="RTP"/>
+            <EventProviderId Value="Phases"/>
+          </EventProviders>
+        </EventCollectorId>
+      </Collectors>
+    </Profile>
+  </Profiles>
+</WindowsPerformanceRecorder>

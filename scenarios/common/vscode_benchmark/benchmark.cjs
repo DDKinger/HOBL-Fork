@@ -202,6 +202,15 @@ function verify(seed) {
     const counts = {};
     const after = artifacts();
     inventory(phase);
+    if (process.env.HOBL_OUTPUT_HASHES === '1') {
+        const hashes = {};
+        for (const entry of fs.readdirSync('out', { recursive: true, withFileTypes: true })) {
+            if (!entry.isFile()) continue;
+            const file = path.join(entry.parentPath, entry.name);
+            hashes[file] = [fs.statSync(file, { bigint: true }).mtimeNs.toString(), sha256(fs.readFileSync(file))];
+        }
+        save(`${phase}_hashes`, hashes);
+    }
     for (const file of after.targets) {
         counts[file] = fs.statSync(file).isDirectory()
             ? fs.readdirSync(file, { recursive: true, withFileTypes: true }).filter(item => item.isFile()).length : 1;

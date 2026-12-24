@@ -19,6 +19,7 @@ class Vscode(scenarios.app_scenario.Scenario):
     # Set default parameters
     Params.setDefault(module, 'loops', '1')
     Params.setDefault(module, 'mode', 'clean', valOptions=['clean', 'incremental'])
+    Params.setDefault(module, 'diagnostic', 'none', valOptions=['none', 'etw', 'outputs'])
 
 
     def setUp(self):
@@ -26,6 +27,9 @@ class Vscode(scenarios.app_scenario.Scenario):
         self.platform = Params.get('global', 'platform')
         self.loops = Params.get(self.module, 'loops')
         self.mode = Params.get(self.module, 'mode')
+        self.diagnostic = Params.get(self.module, 'diagnostic')
+        if self.diagnostic not in ('none', 'etw', 'outputs'):
+            raise ValueError("Invalid diagnostic")
         if int(self.loops) < 1 or self.mode not in ('clean', 'incremental'):
             raise ValueError("Expected positive loops and mode=clean or incremental")
 
@@ -54,7 +58,7 @@ class Vscode(scenarios.app_scenario.Scenario):
     def runTest(self):
         for i in range(int(self.loops)):
             logging.info(f"Running loop {i + 1}")
-            self._call(["pwsh", f"{self.target}\\{self.module}_run.ps1 -Loop {i + 1} -Mode {self.mode}"], timeout=3600)
+            self._call(["pwsh", f"{self.target}\\{self.module}_run.ps1 -Loop {i + 1} -Mode {self.mode} -Diagnostic {self.diagnostic}"], timeout=3600)
 
 
     def tearDown(self):
