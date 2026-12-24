@@ -20,6 +20,7 @@ class NushellBuild(core.app_scenario.Scenario):
     Params.setDefault(module, "loops", "1")
     Params.setDefault(module, "jobs", "0")
     Params.setDefault(module, "toolchain", "1.100.0")
+    Params.setDefault(module, "timing_mode", "wall")
 
     def command(self, phase, sample=1):
         if self.platform.lower() != "windows":
@@ -29,14 +30,18 @@ class NushellBuild(core.app_scenario.Scenario):
         values = [phase, self.workload, self.module, work, self.dut_data_path, self.toolchain]
         if any('"' in value or "\n" in value or "\r" in value for value in values):
             raise ValueError("Invalid quote or newline in workload arguments.")
+        timing = f' -TimingMode {self.timing_mode} -Loops {self.loops}' if phase == "run" else ""
         return ["pwsh", f'-NoProfile -NonInteractive -File "{resources}\\invoke.ps1" '
                 f'-Phase {phase} -Workload {self.workload} -Scenario {self.module} '
                 f'-WorkRoot "{work}" -DataDir "{self.dut_data_path}" '
-                f'-Toolchain "{self.toolchain}" -Jobs {self.jobs} -Sample {sample}']
+                f'-Toolchain "{self.toolchain}" -Jobs {self.jobs} -Sample {sample}{timing}']
 
     def setUp(self):
         self.platform = Params.get("global", "platform")
         self.loops = int(Params.get(self.module, "loops"))
+        self.timing_mode = Params.get(self.module, "timing_mode")
+        if self.timing_mode not in ("wall", "diagnostic"):
+            raise ValueError("timing_mode must be wall or diagnostic")
         self.jobs = int(Params.get(self.module, "jobs"))
         self.toolchain = Params.get(self.module, "toolchain")
         if self.loops < 1 or not 0 <= self.jobs <= 4096:
@@ -64,6 +69,8 @@ class NushellBuild(core.app_scenario.Scenario):
             raise
 
     def runTest(self):
+        if getattr(self, "prep_run_only", False):
+            return
         try:
             for sample in range(1, self.loops + 1):
                 self._call(self.command("run", sample), timeout=2700)

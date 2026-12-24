@@ -102,6 +102,21 @@ class ScenarioTests(unittest.TestCase):
         self.assertTrue(all(event[2].endswith(NAME + "_resources")
                             for event in test.events if isinstance(event, tuple) and event[0] == "upload"))
 
+    def test_prep_only_does_not_build_and_diagnostic_reaches_runner(self):
+        Parameters.values[NAME, "timing_mode"] = "diagnostic"
+        Parameters.values[NAME, "loops"] = "2"
+        test = self.instance()
+        test.setUp()
+        test.prep_run_only = True
+        count = len(test.events)
+        test.runTest()
+        self.assertEqual(len(test.events), count)
+        test.prep_run_only = False
+        test.runTest()
+        self.assertEqual(test.events[count:], [test.command("run", 1), test.command("run", 2)])
+        self.assertIn("diagnostic", test.events[-1][1])
+        test.tearDown()
+
     def test_prep_failure_does_not_start_measurement(self):
         test = self.instance()
         test.fail_phase = "prep "

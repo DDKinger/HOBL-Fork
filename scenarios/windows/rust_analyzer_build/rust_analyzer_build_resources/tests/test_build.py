@@ -153,6 +153,69 @@ class BuildTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "cancelled"):
                 build.execute_build(command, root, dict(os.environ), root, root / "cancelled", 10)
 
+    def test_wall_samples_survive_diagnostics_and_failures(self):
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(build, "host_triple", return_value="test-host"), \
+                patch.object(build, "native_environment", return_value={"PATH": "", "RUSTC_LOG": "info"}), \
+                patch.object(build, "assert_source"), patch.object(build, "capture", return_value="2"), \
+                patch.object(build, "execute_build") as execute:
+            root = Path(directory)
+            name = build.WORKLOADS[0]
+            args = SimpleNamespace(workload=name, scenario=ROOT.parent.name, toolchain=None,
+                                   work_root=root, data_dir=root / "data", jobs=2, sample=1,
+                                   loops=2, timing_mode="wall", timeout=60)
+            config, toolchain, _, data = build.load_context(args)
+            build.write_json(root / ".hobl-rust-workload.json", {"workload": name})
+            (root / "source").mkdir()
+            lock = root / "source" / "Cargo.lock"
+            lock.touch()
+            tools = {key: str(lock) for key in ("rustc", "cargo", "rustdoc")}
+            build.write_json(root / "prepared.json", {
+                "workload": name, "toolchain": toolchain, "host_triple": "test-host",
+                "recipe_sha256": build.digest(ROOT / (name + ".json")),
+                "tools": tools, "tool_hashes": {key: build.digest(lock) for key in tools},
+                "lock_sha256": build.digest(lock), "linker_policy": "test",
+            })
+
+            def simulate(command, source, env, work, prefix, timeout):
+                diagnostic = args.timing_mode == "diagnostic"
+                for option in ("--timings", "--message-format=json"):
+                    self.assertEqual(option in command, diagnostic)
+                self.assertEqual("RUSTC_LOG" in env, diagnostic)
+                exe = work / "target" / "release" / (config["binary"] + (".exe" if os.name == "nt" else ""))
+                exe.parent.mkdir(parents=True)
+                exe.touch()
+                if diagnostic:
+                    report = work / "target" / "cargo-timings" / "cargo-timing.html"
+                    report.parent.mkdir()
+                    report.write_text("test")
+                    prefix.with_suffix(".stdout.jsonl").write_text(
+                        '{"reason":"compiler-artifact","fresh":false}\n{"reason":"build-finished","success":true}')
+                return dict(exit_code=0, scenario_runtime=args.sample, build_time=args.sample)
+
+            execute.side_effect = simulate
+            build.run(args)
+            args.sample = 2
+            build.run(args)
+            csv_path = data / f"{args.scenario}_results.csv"
+            original = csv_path.read_text()
+            self.assertIn("sample_0001_build_time,1", original)
+            self.assertIn("sample_0002_build_time,2", original)
+            args.timing_mode = "diagnostic"
+            build.run(args)
+            self.assertTrue(list(data.glob("*.timings.html")))
+            diag = json.loads(next(data.glob("*-diagnostic-*.json")).read_text())
+            self.assertNotIn("build_time", diag)
+            self.assertNotIn("scenario_runtime", diag)
+            args.timing_mode = "wall"
+            execute.side_effect = TimeoutError("test timeout")
+            with self.assertRaises(TimeoutError):
+                build.run(args)
+            records = [json.loads(p.read_text()) for p in data.glob("*.json")]
+            self.assertEqual(len(records), 4)
+            self.assertEqual([r["error"] for r in records if not r["verified"]], ["test timeout"])
+            self.assertEqual(csv_path.read_text(), original)
+
     def test_artifacts_reject_cached_or_failed_builds(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "cargo.jsonl"

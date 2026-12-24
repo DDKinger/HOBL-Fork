@@ -21,6 +21,7 @@ class MacRustAnalyzerBuild(core.app_scenario.Scenario):
     Params.setDefault(module, "loops", "1")
     Params.setDefault(module, "jobs", "0")
     Params.setDefault(module, "toolchain", "1.100.0")
+    Params.setDefault(module, "timing_mode", "wall")
 
     def command(self, phase, sample=1):
         if self.platform.lower() != "macos":
@@ -29,11 +30,16 @@ class MacRustAnalyzerBuild(core.app_scenario.Scenario):
         work = posixpath.join(self.dut_exec_path, self.module + "-work")
         arguments = [posixpath.join(resources, "invoke.sh"), phase, self.workload, self.module,
                      work, self.dut_data_path, self.toolchain, str(self.jobs), str(sample)]
+        if phase == "run":
+            arguments.extend(["--timing-mode", self.timing_mode, "--loops", str(self.loops)])
         return ["sh", shlex.join(arguments)]
 
     def setUp(self):
         self.platform = Params.get("global", "platform")
         self.loops = int(Params.get(self.module, "loops"))
+        self.timing_mode = Params.get(self.module, "timing_mode")
+        if self.timing_mode not in ("wall", "diagnostic"):
+            raise ValueError("timing_mode must be wall or diagnostic")
         self.jobs = int(Params.get(self.module, "jobs"))
         self.toolchain = Params.get(self.module, "toolchain")
         if self.loops < 1 or not 0 <= self.jobs <= 4096:
@@ -61,6 +67,8 @@ class MacRustAnalyzerBuild(core.app_scenario.Scenario):
             raise
 
     def runTest(self):
+        if getattr(self, "prep_run_only", False):
+            return
         try:
             for sample in range(1, self.loops + 1):
                 self._call(self.command("run", sample), timeout=2700)

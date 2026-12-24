@@ -13,6 +13,15 @@ jobs=${7:-0}
 sample=${8:-1}
 python_exe=${9:-}
 repository=${10:-}
+timing_mode=wall
+loops=1
+if [ "$python_exe" = "--timing-mode" ]; then
+    timing_mode=${10}
+    [ "${11}" = "--loops" ] || exit 2
+    loops=${12}
+    python_exe=
+    repository=
+fi
 case "$scenario" in
     mac_nushell_build) ;;
     *) printf ' ERROR - Invalid scenario name.\n' >&2; exit 1 ;;
@@ -47,7 +56,7 @@ fi
 "$venv/bin/python" -c 'import json, subprocess, tomllib; import sys; assert sys.version_info >= (3, 11)'
 set -- "$script_dir/build.py" "$phase" --workload "$workload" --scenario "$scenario" \
     --work-root "$work_root" --data-dir "$data_dir" --toolchain "$toolchain" \
-    --jobs "$jobs" --sample "$sample"
+    --jobs "$jobs" --sample "$sample" --timing-mode "$timing_mode" --loops "$loops"
 if [ -n "$repository" ]; then
     set -- "$@" --repository "$repository"
 fi

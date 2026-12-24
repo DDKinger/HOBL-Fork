@@ -11,7 +11,9 @@ param(
     [string]$Toolchain = '1.100.0',
     [string]$Repository = '',
     [int]$Jobs = 0,
-    [int]$Sample = 1
+    [int]$Sample = 1,
+    [ValidateSet('wall', 'diagnostic')][string]$TimingMode = 'wall',
+    [int]$Loops = 1
 )
 $ErrorActionPreference = 'Stop'
 try {
@@ -59,6 +61,7 @@ try {
         "$PSScriptRoot\build.py", $Phase, '--workload', $Workload, '--scenario', $Scenario,
         '--work-root', $WorkRoot, '--data-dir', $DataDir, '--toolchain', $Toolchain,
         '--jobs', "$Jobs", '--sample', "$Sample"
+        '--timing-mode', $TimingMode, '--loops', "$Loops"
     )
     if ($Repository) { $arguments += @('--repository', $Repository) }
     & $venvPython @arguments

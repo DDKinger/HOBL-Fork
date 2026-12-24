@@ -38,10 +38,10 @@ respective packages; Linux is not supported.
 
 ## Measurement and lifecycle
 
-The timed command is:
+The default `timing_mode=wall` command is:
 
 ```text
-cargo build --frozen --release -p PACKAGE --bin BINARY --jobs N --timings --message-format=json
+cargo build --frozen --release -p PACKAGE --bin BINARY --jobs N
 ```
 
 `scenario_runtime` and `build_time` are the same Cargo wall-clock interval.
@@ -52,9 +52,15 @@ Every sample starts with empty compiler outputs; dependency sources and OS
 caches remain warm. Ambient compiler overrides are removed; checked-in project
 configuration remains intact.
 
-Results include key/value CSV, per-sample JSON, Cargo stdout/stderr and timing
-HTML, source/tool hashes, runner inventory and binary smoke checks. macOS also
-records child CPU/RSS; summed Cargo unit durations are not elapsed build time.
+Use a separate `timing_mode=diagnostic` run for `--timings --message-format=json`
+and timestamped rustc linker logging. Only diagnostics require fresh artifact
+messages and HTML; they never publish wall metrics. Both modes record unique
+per-attempt JSON (including failures), Cargo logs, and verify the fresh binary.
+Successful wall samples append key/value CSV rows. For `loops>1` keys include
+`sample_0001_`, `sample_0002_`, etc.; single-loop metric names are unchanged.
+For standalone multi-sample runs pass `-TimingMode wall -Loops N` on Windows
+or append `--timing-mode wall --loops N` after the sample number on macOS.
+macOS records child CPU/RSS; summed Cargo unit durations are not elapsed build time.
 Cancellation targets only the owned process tree. Concurrent work is rejected.
 Teardown removes only target outputs, preserving all prep-installed resources.
 A stale lock requires operator investigation, not automatic deletion.

@@ -174,7 +174,8 @@ def execute_build(command, source, env, root, prefix, timeout):
     if sys.platform == "darwin":
         import resource
         usage_before = resource.getrusage(resource.RUSAGE_CHILDREN)
-    with prefix.with_suffix(".stdout.jsonl").open("w", encoding="utf-8") as stdout, \
+    suffix = ".stdout.jsonl" if "--message-format=json" in command else ".stdout.log"
+    with prefix.with_suffix(suffix).open("w", encoding="utf-8") as stdout, \
             prefix.with_suffix(".stderr.log").open("w", encoding="utf-8") as stderr:
         started = time.perf_counter()
         process = subprocess.Popen(
@@ -313,6 +314,21 @@ def prepare(args):
 
 def run(args):
     config, toolchain, root, data = load_context(args)
+    token = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + "-" + uuid.uuid4().hex[:8]
+    prefix = data / f"{args.scenario}-{args.timing_mode}-{args.sample:04d}-{token}"
+    result = dict(scenario=args.scenario, sample=args.sample, timing_mode=args.timing_mode,
+                  workload=config["name"], revision=config["revision"], toolchain=toolchain, verified=False)
+    try:
+        run_sample(args, config, toolchain, root, prefix, result)
+        result["verified"] = True
+    except BaseException as error:
+        result["error"] = str(error)
+        raise
+    finally:
+        write_json(prefix.with_suffix(".json"), result)
+
+
+def run_sample(args, config, toolchain, root, prefix, result):
     assert_owned(root, config["name"])
     with locked(root):
         (root / "cancel").unlink(missing_ok=True)
@@ -338,28 +354,31 @@ def run(args):
         jobs = args.jobs or os.cpu_count()
         command = [receipt["tools"]["cargo"], "build", "--frozen", "--release",
                    "-p", config["package"], "--bin", config["binary"],
-                   "--jobs", str(jobs), "--timings", "--message-format=json"]
-        token = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + "-" + uuid.uuid4().hex[:8]
-        prefix = data / token
-        csv_path = data / f"{args.scenario}_results.csv"
-        csv_path.unlink(missing_ok=True)
-        print(f"Timed command: {' '.join(command)}", flush=True)
-        result = execute_build(command, source, env, root, prefix, args.timeout)
+                   "--jobs", str(jobs)]
+        diagnostic = args.timing_mode == "diagnostic"
+        if diagnostic:
+            command.extend(["--timings", "--message-format=json"])
+            env.update(RUSTC_LOG="rustc_codegen_ssa::back::link=info", RUSTC_LOG_FORMAT_JSON="1")
+        print(f"{args.timing_mode} command: {' '.join(command)}", flush=True)
         result.update(
-            workload=config["name"], scenario=args.scenario, sample=args.sample,
-            revision=config["revision"], toolchain=toolchain, host_triple=host_triple(),
+            host_triple=host_triple(),
             architecture=architecture(), jobs=jobs, command=command,
             harness_sha256=digest(__file__), lock_sha256=receipt["lock_sha256"],
             linker_policy=receipt["linker_policy"], target_was_empty=True,
         )
-        write_json(prefix.with_suffix(".json"), result)
+        measurement = execute_build(command, source, env, root, prefix, args.timeout)
+        if diagnostic:
+            measurement["diagnostic_seconds"] = measurement.pop("build_time")
+            measurement.pop("scenario_runtime")
+        result.update(measurement)
         if result["exit_code"] != 0:
             tail = prefix.with_suffix(".stderr.log").read_text(encoding="utf-8")[-12000:]
             raise RuntimeError(f"Cargo failed with exit code {result['exit_code']}:\n{tail}")
-        result["compiled_artifacts"] = cargo_artifacts(prefix.with_suffix(".stdout.jsonl"))
+        if diagnostic:
+            result["compiled_artifacts"] = cargo_artifacts(prefix.with_suffix(".stdout.jsonl"))
+            report = root / "target" / "cargo-timings" / "cargo-timing.html"
+            shutil.copyfile(report, prefix.with_suffix(".timings.html"))
         assert_source(source, config["revision"], env)
-        report = root / "target" / "cargo-timings" / "cargo-timing.html"
-        shutil.copyfile(report, prefix.with_suffix(".timings.html"))
         binary = root / "target" / "release" / (config["binary"] + (".exe" if os.name == "nt" else ""))
         result["binary_sha256"] = digest(binary)
         result["binary_bytes"] = binary.stat().st_size
@@ -368,14 +387,18 @@ def run(args):
             value = capture([binary, "--no-config-file", "-c", "1 + 1"], env=env, timeout=60)
             if value != "2":
                 raise RuntimeError(f"Nushell smoke test returned {value!r} instead of '2'.")
-        result["verified"] = True
-        write_json(prefix.with_suffix(".json"), result)
-        with csv_path.open("w", newline="", encoding="utf-8") as stream:
+        if diagnostic:
+            print(f"Verified diagnostic sample: {prefix.name}", flush=True)
+            return
+        # HOBL rolls CSV rows into a dictionary; repeated keys would lose earlier loops.
+        key_prefix = "" if args.loops == 1 else f"sample_{args.sample:04d}_"
+        csv_path = prefix.parent / f"{args.scenario}_results.csv"
+        with csv_path.open("a", newline="", encoding="utf-8") as stream:
             writer = csv.writer(stream)
             for key in ("scenario_runtime", "build_time", "architecture", "jobs",
                         "build_user", "build_sys", "build_cputime"):
                 if key in result:
-                    writer.writerow([key, result[key]])
+                    writer.writerow([key_prefix + key, result[key]])
         print("========================================", flush=True)
         print(f"{args.scenario} Build Metrics Summary", flush=True)
         print(f"scenario_runtime: {result['scenario_runtime']:.6f} seconds", flush=True)
@@ -396,11 +419,13 @@ def main():
     parser.add_argument("--jobs", type=int, default=0)
     parser.add_argument("--timeout", type=int, default=2400)
     parser.add_argument("--sample", type=int, default=1)
+    parser.add_argument("--loops", type=int, default=1)
+    parser.add_argument("--timing-mode", choices=("wall", "diagnostic"), default="wall")
     args = parser.parse_args()
     if args.scenario != "rust_analyzer_build":
         parser.error("scenario must be one of the registered HOBL scenario names")
-    if not 0 <= args.jobs <= 4096 or not 1 <= args.timeout <= 2400 or args.sample < 1:
-        parser.error("invalid jobs, timeout or sample")
+    if not 0 <= args.jobs <= 4096 or not 1 <= args.timeout <= 2400 or not 1 <= args.sample <= args.loops:
+        parser.error("invalid jobs, timeout or sample/loops")
     if args.phase == "prep":
         prepare(args)
     elif args.phase == "run":
