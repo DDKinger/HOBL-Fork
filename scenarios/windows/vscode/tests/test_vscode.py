@@ -22,6 +22,7 @@ EDIT = 'src/vs/base/common/strings.ts'
 COMPILER = r"""
 const fs = require('node:fs'), path = require('node:path');
 const fault = process.env.FAULT;
+if (fs.existsSync('extensions/out/old.js')) process.exit(24);
 if (fault === 'network') {
     try { require('node:net').connect(1234, '127.0.0.1'); } catch {}
 }
@@ -36,7 +37,7 @@ for (const dir of ['out', 'extensions/git/out', 'extensions/copilot/dist']) {
     for (let i=0; i<11; ++i) output(`${dir}/${i}.js`);
 }
 for (const name of [
-    'extensions/git/out/main.js', 'extensions/copilot/dist/extension.js', 'extensions/copilot/dist/web.js',
+    'extensions/git/out/main.js', 'extensions/out/webServer.js', 'extensions/copilot/dist/extension.js', 'extensions/copilot/dist/web.js',
     'extensions/copilot/.vscode/extensions/test-extension/dist/simulation-extension.js',
     'extensions/copilot/node_modules/@vscode/copilot-typescript-server-plugin/dist/main.js',
     'src/vs/base/browser/ui/codicons/codicon/codicon.ttf',
@@ -81,9 +82,14 @@ class RunnerTests(unittest.TestCase):
         self.metrics = self.data / (self.name + '_results.csv')
         self.env = dict(os.environ, HOME=str(self.root), USERPROFILE=str(self.root), FIXTURE_METRICS=str(self.metrics))
         put(self.src / EDIT, 'export const original = 1;\n')
+        put(self.src / 'extensions/out/old.js', 'stale web output')
         put(self.src / '.gitignore', 'out/\nnode_modules/\ndist/\n*.tsbuildinfo\ncodicon.ttf\n')
-        packages = json.dumps({'packages': {'node_modules/demo': {'version': '1.0'}}})
         platform = command('node', '-p', 'process.platform + "-" + process.arch')
+        packages = json.dumps({'packages': {
+            'node_modules/demo': {'version': '1.0'},
+            'node_modules/packageMocks/keytar': {'extraneous': True},
+            'node_modules/@parcel/watcher-' + platform: {'optional': True, 'version': '2.5.6'},
+        }})
         arm = platform.endswith('-arm64')
         header = (b'MZ' + bytes(58) + struct.pack('<I4sH', 64, b'PE\0\0', 0xaa64 if arm else 0x8664)
                   if os.name == 'nt' else struct.pack('<II', 0xfeedfacf, 0x100000c if arm else 0x1000007))
@@ -162,6 +168,8 @@ exit "$rc"
             put(self.src / EDIT, 'local change\n')
         elif fault == 'arch':
             script = script.replace('process.arch === arch', 'process.arch === "wrong-arch"')
+        elif fault == 'dependency':
+            put(self.src / 'node_modules/demo/package.json', '{"version":"2.0"}')
         put(self.helpers / 'benchmark.cjs', script)
         args = ([self.shell, self.script.as_posix(), str(loop), mode] if self.mac else
                 ['pwsh', '-NoProfile', '-File', self.script, '-Loop', str(loop), '-Mode', mode])
@@ -175,6 +183,8 @@ exit "$rc"
         if fault == 'dirty':
             self.assertEqual((self.src / EDIT).read_text(), 'local change\n')
             command('git', 'restore', '--', EDIT, cwd=self.src)
+        elif fault == 'dependency':
+            put(self.src / 'node_modules/demo/package.json', '{"version":"1.0"}')
         self.assertEqual(command('git', 'status', '--porcelain', '-uno', cwd=self.src), '', details)
         self.assertEqual(len(list(self.data.glob(f'*_{loop}_{mode}_*_build.log'))), 1)
         if fault != 'iteration':
@@ -193,7 +203,7 @@ exit "$rc"
     def exercise(self, mac):
         self.helper_source = (HELPERS / 'benchmark.cjs').read_text()
         self.fixture(mac)
-        faults = ['', '', '', 'cleanup', 'missing', 'version', 'sha', 'network', 'dirty', 'arch']
+        faults = ['', '', '', 'cleanup', 'missing', 'version', 'sha', 'network', 'dirty', 'arch', 'dependency']
         if mac:
             faults.extend(['empty', 'corrupt'])
         for index, fault in enumerate(faults, 1):
@@ -204,6 +214,7 @@ exit "$rc"
                     'version': 'v0.0.0', 'sha': 'Expected VS Code 1.132.0',
                     'network': 'Network guard missing or blocked TCP',
                     'dirty': 'Tracked checkout is dirty', 'arch': 'Non-native Node architecture',
+                    'dependency': 'Installed package versions differ',
                     'empty': 'Invalid /usr/bin/time output', 'corrupt': 'Invalid /usr/bin/time output',
                 }[fault]
                 self.assertIn(message, details)

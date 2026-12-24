@@ -21,7 +21,7 @@ const edit = '\nexport const hoblBenchmarkEdit = "hobl-fixed-edit";\n';
 const plugin = 'extensions/copilot/node_modules/@vscode/copilot-typescript-server-plugin';
 const codicon = 'src/vs/base/browser/ui/codicons/codicon/codicon.ttf';
 const entries = [
-    'out/main.js', 'out/vs/base/common/strings.js', 'extensions/git/out/main.js',
+    'out/main.js', 'out/vs/base/common/strings.js', 'extensions/git/out/main.js', 'extensions/out/webServer.js',
     'extensions/copilot/dist/extension.js', 'extensions/copilot/dist/web.js',
     'extensions/copilot/.vscode/extensions/test-extension/dist/simulation-extension.js',
     `${plugin}/dist/main.js`, codicon,
@@ -100,10 +100,21 @@ function dependencies() {
         item.missing = Object.keys(lock).filter(key => key && !packages[key]);
         item.extra = Object.keys(packages).filter(key => !lock[key]);
         item.drift = [];
+        item.pruned = [];
+        const watcher = `node_modules/@parcel/watcher-${process.platform}-${process.arch}`;
+        if (lock[watcher]) item.watcherPrebuildPresent = fs.existsSync(path.join(base, watcher, 'package.json'));
         for (const [key, pkg] of Object.entries(packages)) {
             if (pkg.link) continue;
             const manifest = path.join(base, key, 'package.json');
             const actual = fs.existsSync(manifest) ? JSON.parse(read(manifest)).version : null;
+            // VS Code's postinstall removes optional @parcel/watcher prebuilds
+            // after npm writes its hidden lock. keytar is a local linked mock
+            // whose lock also contains a versionless, extraneous placeholder.
+            if (actual === null && ((key === watcher && lock[key]?.optional && lock[key].version === pkg.version) ||
+                (key === 'node_modules/packageMocks/keytar' && lock[key]?.extraneous && !pkg.version))) {
+                item.pruned.push(key);
+                continue;
+            }
             if (pkg.version !== actual || (lock[key] && lock[key].version !== actual)) {
                 item.drift.push({ key, locked: lock[key]?.version, installed: pkg.version, actual });
             }
@@ -133,7 +144,8 @@ function dependencies() {
 function artifacts() {
     const ignored = git('ls-files', '--others', '--ignored', '--exclude-standard', '--directory', '-z')
         .split('\0').filter(Boolean).map(file => file.replace(/\/$/, ''));
-    const targets = new Set(['out', '.build', codicon, plugin]);
+    // typescript-language-features/web emits to ../../out, not its own out/.
+    const targets = new Set(['out', '.build', 'extensions/out', codicon, plugin]);
     for (const file of ignored) {
         if (/(^|\/)node_modules$/.test(file)) {
             targets.add(`${file}/.cache`);
@@ -177,6 +189,7 @@ function verify(seed) {
     const network = read(`${prefix}_${phase}_network.log`);
     const nodes = network.match(/^node .*$/gm) || [];
     assert(nodes.length > 0 && !network.includes('blocked'), 'Network guard missing or blocked TCP');
+    assert(nodes.every(line => line.includes(` ${process.arch} ${process.version} `)), 'Mixed Node toolchains');
     assert(!/\b(?:downloading|downloaded|fetching|http fetch)\b|https?:\/\//i.test(log), 'Download marker in build log');
     assert(log.includes('npm-run-all2 -lp compile-client compile-copilot') &&
         log.includes("Finished 'compile'") && /Finished compile-src .* with 0 errors/.test(log) &&

@@ -38,7 +38,8 @@ Windows requires PowerShell 7+; ARM64 uses Visual Studio Community. macOS uses z
 the official `/usr/local/bin` Node package and the prep-time spdlog/fmt workaround.
 
 - `clean` removes generated client, extension, media, TypeScript build info and Copilot
-  outputs (including its generated TypeScript plugin) **before** timing. Installed
+  outputs (including the shared `extensions/out` web compiler output and the generated
+  Copilot TypeScript plugin) **before** timing. Installed
   dependencies, the OS file cache and package download caches are not cold.
 - `incremental` first performs an untimed, verified clean compile **each loop**.
   It appends the same exported constant to `src/vs/base/common/strings.ts`, measures
@@ -57,6 +58,12 @@ audits, and Node network logs. macOS also keeps raw `/usr/bin/time -p` output.
 Incremental runs retain the seed separately. First-loop `*_files.json.gz` snapshots
 map relative paths to `[size, mtimeMs, ctimeMs]` (directories: `null`), excluding `.git`
 and not following symlinks. Verification and snapshot collection are outside the timer.
+The dependency report compares tracked locks to npm's hidden installed-tree locks
+and checks actual package versions. Missing platform packages, VS Code's postinstall
+removal of optional `@parcel/watcher-*` prebuilds and the extraneous, versionless
+keytar mock placeholder are recorded separately. Copilot's postinstall re-copies
+platform SDK assets into its installed `@github/copilot` package; this is a prep
+dependency, not a compiler cache. Do not delete that package between loops.
 
 ## Offline runner tests
 
