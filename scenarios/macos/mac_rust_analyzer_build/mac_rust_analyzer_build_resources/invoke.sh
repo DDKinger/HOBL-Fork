@@ -35,25 +35,64 @@ if [ "$(uname -s)" != Darwin ]; then
     exit 1
 fi
 venv="$script_dir/.venvs/$scenario"
-if [ "$phase" = prep ] && [ ! -x "$venv/bin/python" ]; then
-    if [ -z "$python_exe" ]; then
-        if ! command -v pyenv >/dev/null 2>&1; then
-            printf ' ERROR - Install HOBL pyenv first, or supply Python explicitly for standalone validation.\n' >&2
+if [ ! -x "$venv/bin/python" ]; then
+    case "$phase" in
+        kill|teardown) exit 0 ;;
+        prep) ;;
+        *) printf ' ERROR - Scenario Python environment missing; re-run prep.\n' >&2; exit 1 ;;
+    esac
+fi
+
+native_arch=$(uname -m)
+# A translated shell may report x86_64 on Apple Silicon.
+if [ "$(/usr/sbin/sysctl -n hw.optional.arm64 2>/dev/null || :)" = 1 ]; then
+    native_arch=arm64
+fi
+check_python() {
+    "$1" -I -B -c 'import platform, sys, tomllib, venv
+sys.exit(0 if sys.version_info >= (3, 11) and platform.machine() == sys.argv[1] else 1)' "$native_arch"
+}
+
+find_python() {
+    # SimpleRemote runs non-login sh: do not rely on shell startup files or change pyenv defaults.
+    root=${PYENV_ROOT:-${HOME:+$HOME/.pyenv}}
+    for manager in "${root:+$root/bin/pyenv}" "$(command -v pyenv || :)" \
+                   /opt/homebrew/bin/pyenv /usr/local/bin/pyenv; do
+        [ -x "$manager" ] || continue
+        candidate=$(PYENV_VERSION=3.12.10 "$manager" which python 2>/dev/null) || continue
+        if [ -x "$candidate" ] && check_python "$candidate" >/dev/null 2>&1; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    done
+    for candidate in "${root:+$root/versions/3.12.10/bin/python3}" "${root:+$root/shims/python3}" \
+                     "${root:+$root/bin/python3}" "$(command -v python3 || :)" \
+                     /opt/homebrew/bin/python3 /usr/local/bin/python3 /usr/bin/python3; do
+        if [ -x "$candidate" ] && check_python "$candidate" >/dev/null 2>&1; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    done
+    return 1
+}
+
+if [ ! -x "$venv/bin/python" ]; then
+    if [ -n "$python_exe" ]; then
+        if ! check_python "$python_exe"; then
+            printf ' ERROR - Explicit Python must be native %s Python >=3.11 with tomllib and venv.\n' "$native_arch" >&2
             exit 1
         fi
-        if ! pyenv versions --bare | grep -qx '3.12.10'; then
-            pyenv install 3.12.10
-        fi
-        python_exe=$(PYENV_VERSION=3.12.10 pyenv which python)
+    elif ! python_exe=$(find_python); then
+        printf ' ERROR - No native %s Python >=3.11 with tomllib and venv found via pyenv, PATH or Homebrew.\n' "$native_arch" >&2
+        exit 1
     fi
     printf 'Python: %s\n' "$python_exe"
-    "$python_exe" -m venv --without-pip "$venv"
+    "$python_exe" -I -B -m venv --without-pip "$venv"
 fi
-if [ ! -x "$venv/bin/python" ]; then
-    printf ' ERROR - Scenario Python environment missing; re-run prep.\n' >&2
+if ! check_python "$venv/bin/python"; then
+    printf ' ERROR - Scenario venv needs native %s Python >=3.11 with tomllib and venv.\n' "$native_arch" >&2
     exit 1
 fi
-"$venv/bin/python" -c 'import json, subprocess, tomllib; import sys; assert sys.version_info >= (3, 11)'
 set -- "$script_dir/build.py" "$phase" --workload "$workload" --scenario "$scenario" \
     --work-root "$work_root" --data-dir "$data_dir" --toolchain "$toolchain" \
     --jobs "$jobs" --sample "$sample" --timing-mode "$timing_mode" --loops "$loops"

@@ -21,20 +21,23 @@ automatically deleted: inspect any existing DUT before removing legacy data.
 
 ## Prerequisites and parameters
 
-Git, rustup, and native development tools must already be installed (Visual
-Studio C++/SDK on Windows; Xcode Command Line Tools on macOS). Missing tools fail
-explicitly. Prep uses HOBL pyenv, installs the pinned Python version only if
-missing, and creates a private dependency-free venv without changing shared
-Python packages.
+Git, rustup, Xcode Command Line Tools and native Python 3.11+ with `tomllib`
+and `venv` must already be installed. Prep reuses the scenario venv. To create
+it, the non-login launcher honors an explicit Python (standalone argument 9),
+otherwise preferring an existing pyenv 3.12.10 before trying pyenv shims,
+`python3` on PATH, Homebrew and system Python. It does not install Python,
+modify shell profiles or change pyenv defaults. With no venv, `kill` and
+`teardown` return successfully; `run` still requires successful prep.
 
 Defaults: `loops=1`, `jobs=0` (all logical CPUs), `toolchain=1.100.0`.
 The JSON recipe pins source and compiler versions. Upstream default features,
 release profiles and linker configuration are preserved. No distribution PGO,
 custom profile overrides, plugin builds or release packaging are added.
 
-Select `mac_rust_analyzer_build` with the same HOBL profile and instrumentation used for other
-developer scenarios. Windows/macOS x64 and Arm64 are supported by their
-respective packages; Linux is not supported.
+Select `mac_rust_analyzer_build` with `global:run_type=RA` to keep the HOBL
+run name below 32 characters (the default `Power` prefix is too long).
+Windows/macOS x64 and Arm64 are supported by their respective packages;
+Linux is not supported.
 
 ## Measurement and lifecycle
 
