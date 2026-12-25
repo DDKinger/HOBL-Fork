@@ -1,0 +1,15 @@
+<Project>
+  <!-- Redirect only existing compiler inputs. Never edit the restored packages. -->
+  <Target Name="HoblSelectILLink" BeforeTargets="CoreCompile">
+    <ItemGroup Condition="'$(NET_ASPIRE_ILLINK_DIR)' != ''">
+      <_HoblOriginal Include="@(Analyzer)" Condition="'%(Filename)' == 'ILLink.RoslynAnalyzer' or '%(Filename)' == 'ILLink.CodeFixProvider'" />
+      <Analyzer Remove="@(_HoblOriginal)" />
+      <Analyzer Include="@(_HoblOriginal->'$(NET_ASPIRE_ILLINK_DIR)/%(Filename)%(Extension)')" />
+    </ItemGroup>
+    <ItemGroup>
+      <_HoblSelected Include="@(Analyzer)" Condition="'%(Filename)' == 'ILLink.RoslynAnalyzer' or '%(Filename)' == 'ILLink.CodeFixProvider'" />
+    </ItemGroup>
+    <Message Importance="high" Condition="'@(_HoblSelected)' != ''"
+             Text="HOBL-ILLink|$(NETCoreSdkVersion)|$(MSBuildProjectName)|$(TargetFramework)|@(_HoblSelected->'%(FullPath)', '|')" />
+  </Target>
+</Project>

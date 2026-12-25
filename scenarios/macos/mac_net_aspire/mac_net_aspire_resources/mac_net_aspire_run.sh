@@ -7,9 +7,18 @@ METRICS_FILE="$LOG_DIR/mac_net_aspire_results.csv"
 LOG_FILE="$LOG_DIR/mac_net_aspire_run.log"
 
 BINLOG_ENABLED=0
-if [ "$1" = "--binlog" ]; then
-    BINLOG_ENABLED=1
-fi
+ILLINK_MODE=""
+LOOP=""
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --binlog) BINLOG_ENABLED=1 ;;
+        --illink-analyzers) ILLINK_MODE="${2:?Missing analyzer choice}"; shift ;;
+        --loop) LOOP="${2:?Missing loop number}"; shift ;;
+        *) echo " ERROR - Unexpected argument: $1"; exit 1 ;;
+    esac
+    shift
+done
+SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd) || exit 1
 
 # Create log directory if it doesn't exist
 if [ ! -d "$LOG_DIR" ]; then
@@ -79,6 +88,12 @@ parse_time_output() {
     local real_val=$(grep "^real" "$time_file" | awk '{print $2}')
     local user_val=$(grep "^user" "$time_file" | awk '{print $2}')
     local sys_val=$(grep "^sys" "$time_file" | awk '{print $2}')
+    for value in "$real_val" "$user_val" "$sys_val"; do
+        if ! printf '%s\n' "$value" | awk 'NR != 1 || !/^[0-9]+([.][0-9]+)?$/ { exit 1 }'; then
+            log " ERROR - Invalid time measurement: $time_file"
+            return 1
+        fi
+    done
     
     # Calculate cputime = user + sys
     local cputime=$(echo "$user_val + $sys_val" | bc)
@@ -97,7 +112,7 @@ log "-- net_aspire run started"
 
 # Source profile
 if [ -f ~/.zprofile ]; then
-    source ~/.zprofile
+    . "$HOME/.zprofile"
     check_status "Loading profile"
 else
     echo " ERROR - ~/.zprofile not found"
@@ -130,6 +145,11 @@ if [ ! -f "dotnet.sh" ]; then
 fi
 log "✓ dotnet.sh found"
 
+if [ -n "$ILLINK_MODE$LOOP" ]; then
+    . "$SCRIPT_DIR/illink_study.sh" || exit 1
+    prepare_illink_row || exit 1
+fi
+
 # Increase Playwright browser download timeout (default is too short for slow CDN)
 export PLAYWRIGHT_DOWNLOAD_CONNECTION_TIMEOUT=300000
 log "-- Set PLAYWRIGHT_DOWNLOAD_CONNECTION_TIMEOUT=300000 (5 minutes)"
@@ -149,6 +169,13 @@ log "-- net_aspire restore started"
 ./dotnet.sh restore Aspire.slnx
 check_status "Restoring .NET Aspire"
 log "-- net_aspire restore ended"
+
+if [ -n "$ILLINK_MODE" ]; then
+    export CustomAfterDirectoryBuildTargets="$SCRIPT_DIR/illink_study.targets"
+    if [ "$ILLINK_MODE" = new ]; then
+        export NET_ASPIRE_ILLINK_DIR="$SCRIPT_DIR/illink_analyzer"
+    fi
+fi
 
 # ============================================================================
 # Build phase (timed)
@@ -170,8 +197,12 @@ log "-- Build output: $BUILD_LOG"
 /usr/bin/time -p -o "$LOG_DIR/mac_net_aspire_build_time.log" ./dotnet.sh "$@" > "$BUILD_LOG" 2>&1
 check_status "Building .NET Aspire"
 
+if [ -n "$ILLINK_MODE" ]; then
+    verify_illink_build || exit 1
+fi
+
 # Parse build phase timing
-parse_time_output "$LOG_DIR/mac_net_aspire_build_time.log" "build"
+parse_time_output "$LOG_DIR/mac_net_aspire_build_time.log" "build" || exit 1
 
 log "-- net_aspire build ended"
 
@@ -197,6 +228,11 @@ build_user,$build_user
 build_sys,$build_sys
 build_cputime,$build_cputime
 EOF
+check_status "Writing build metrics"
+
+if [ -n "$ILLINK_MODE" ]; then
+    printf '%s,%s,%s,%s\n' "$LOOP" "$ILLINK_MODE" "$build_real" "$SERVER_HASH" >> "$LOG_DIR/mac_net_aspire_illink.trace" || exit 1
+fi
 
 log "✓ Metrics saved to: $METRICS_FILE"
 

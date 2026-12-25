@@ -21,6 +21,9 @@ class MacNetAspire(core.app_scenario.Scenario):
     # Set default parameters
     Params.setDefault(module, 'loops', '4')
     Params.setDefault(module, 'binlog', '0', desc="Collect an MSBuild binary log for each build (adds overhead).", valOptions=['0', '1'])
+    Params.setDefault(module, 'illink_analyzers', '',
+                      desc="Lab only: matched stock or pinned preview ILLink analyzer inputs. Empty keeps ordinary runs unchanged.",
+                      valOptions=['', 'stock', 'new'])
 
 
     def setUp(self):
@@ -28,6 +31,9 @@ class MacNetAspire(core.app_scenario.Scenario):
         self.platform = Params.get('global', 'platform')
         self.loops = Params.get(self.module, 'loops')
         self.binlog = Params.get(self.module, 'binlog') == '1'
+        self.illink = Params.get(self.module, 'illink_analyzers')
+        if self.illink not in ('', 'stock', 'new') or int(self.loops) < 1:
+            raise ValueError("Expected a positive loop count and empty, stock or new illink_analyzers")
 
         self.target = f"{self.dut_exec_path}/{self.resources}"
 
@@ -55,7 +61,7 @@ class MacNetAspire(core.app_scenario.Scenario):
 
 
         try:
-            self._call(["zsh", '-c "cd /Users/Shared/hobl_bin/aspire; ./dotnet.sh restore Aspire.slnx"'])
+            self._call(["zsh", '-c "cd /Users/Shared/hobl_bin/aspire && ./dotnet.sh restore Aspire.slnx"'])
         finally:
             self._copy_data_from_remote(self.result_dir)
 
@@ -64,21 +70,23 @@ class MacNetAspire(core.app_scenario.Scenario):
 
 
     def runTest(self):
-        run_args = " --binlog" if self.binlog else ""
         for i in range(int(self.loops)):
+            run_args = " --binlog" if self.binlog else ""
+            if self.illink:
+                run_args += f" --illink-analyzers {self.illink} --loop {i + 1}"
             logging.info(f"Running loop {i + 1}")
             self._call(["zsh", f"{self.target}/{self.module}_run.sh{run_args}"])
-
-            # TODO: Do we need to call teardown script between each loop to clear cache?
 
 
     def tearDown(self):
         logging.info("Performing teardown.")
-        # Call base class tearDown() to stop measurment, copy back data from DUT, and call tool callbacks
-        core.app_scenario.Scenario.tearDown(self)
-
-        logging.info("Executing teardown script.")
-        self._call(["zsh", '-c "cd /Users/Shared/hobl_bin/aspire; ./dotnet.sh clean Aspire.slnx"'])
+        try:
+            core.app_scenario.Scenario.tearDown(self)
+            logging.info("Executing teardown script.")
+            self._call(["zsh", '-c "cd /Users/Shared/hobl_bin/aspire && ./dotnet.sh clean Aspire.slnx"'])
+        finally:
+            if self.illink:
+                self._call(["zsh", '-c "cd /Users/Shared/hobl_bin/aspire && ./dotnet.sh build-server shutdown"'])
 
 
     def kill(self):
