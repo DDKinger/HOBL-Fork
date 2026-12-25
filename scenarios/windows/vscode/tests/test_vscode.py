@@ -251,8 +251,9 @@ exit "$rc"
         put(self.src / 'node_modules/@typescript/native/bin/tsc', (
             "const fs = require('node:fs');\n"
             "const idx = process.argv.indexOf('--tsBuildInfoFile');\n"
-            "if (idx === -1 || !process.argv[idx + 1].endsWith('tsconfig.monaco.typecheck.tsbuildinfo')) {\n"
-            "  console.error('missing isolated tsBuildInfoFile'); process.exit(3);\n"
+            "const p = idx === -1 ? '' : process.argv[idx + 1].replace(/\\\\/g, '/');\n"
+            "if (!p.endsWith('/.build/tsconfig.monaco.typecheck.tsbuildinfo')) {\n"
+            "  console.error('expected .build/tsconfig.monaco.typecheck.tsbuildinfo, got: ' + p); process.exit(3);\n"
             "}\n"
             "fs.writeFileSync(process.argv[idx + 1], '{}');\n"
             "const src = fs.readFileSync('src/vs/base/common/strings.ts', 'utf8');\n"
@@ -262,7 +263,7 @@ exit "$rc"
         put(self.src / 'build/lib/tsgo.ts', (
             "import * as cp from 'node:child_process';\n"
             "import { createRequire } from 'node:module';\n"
-            "import * as path from 'node:path';\n"
+            "import * as path from 'path';\n"
             "const root = path.dirname(path.dirname(import.meta.dirname));\n"
             "const ts7TscPath = path.join(path.dirname(createRequire(import.meta.url).resolve('@typescript/native/package.json')), 'bin', 'tsc');\n"
             "export function spawnTsgo(projectPath: string, config: { taskName: string; noEmit?: boolean }, onComplete?: () => Promise<void> | void): Promise<void> {\n"
@@ -540,6 +541,8 @@ exit "$rc"
         diff3 = json.loads(diffs3[0].read_text())
         self.assertTrue(diff3['strictByteExact'])
         self.assertEqual(diff3['changedCount'], 0)
+        self.assertEqual(diff3['extraCount'], 0)
+        self.assertFalse((self.src / '.build/tsconfig.monaco.typecheck.tsbuildinfo').exists())
         self.assertFalse((self.src / 'src/tsconfig.monaco.typecheck.tsbuildinfo').exists())
         self.assertEqual(command('git', 'status', '--porcelain', '-uno', cwd=self.src), '')
 

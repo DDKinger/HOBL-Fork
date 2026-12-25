@@ -76,9 +76,11 @@ teardown:
   non-zero exit codes/signals on `close`.
 - `draft_a_tsgo`: migrates `monaco-typecheck` from single-threaded JS `tsc6` to
   the repository's native TS7 `spawnTsgo` helper (matching `package.json`'s
-  `monaco-compile-check`), isolating its incremental cache to
-  `src/tsconfig.monaco.typecheck.tsbuildinfo` (auto-cleaned between loops,
-  leaving `out/` 100% unchanged) and waiting on `close` to flush diagnostics.
+  `monaco-compile-check`), isolating its incremental cache under
+  `.build/tsconfig.monaco.typecheck.tsbuildinfo` (outside `src/` so
+  `gulp.src('src/**')` never copies it into `out/`, auto-cleaned with `.build/`
+  between loops, keeping all 9,305 `out/` files 100% byte-exact with 0 extra
+  files) and waiting on `close` to flush diagnostics.
 - `step1`: eliminates synchronous pre-emit blocking and dead work in `compile-src`
   (start `spawnTsgo` immediately; run non-watch `MonacoGenerator` in a worker
   thread reusing a single `ts.LanguageService`; skip `util.loadSourcemaps()` and

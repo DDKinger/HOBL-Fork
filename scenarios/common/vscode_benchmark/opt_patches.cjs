@@ -18,7 +18,7 @@ const VALID_OPTS = new Set([
 const JOURNAL = path.join('.git', 'hobl_vscode_opt.json');
 const MONACO_NEG_FILE = 'src/vs/base/common/strings.ts';
 const MONACO_NEG_SNIPPET = '\nconst __hoblMonacoNegTest: number = "hobl-expected-type-error";\n';
-const MONACO_TSBUILDINFO = 'src/tsconfig.monaco.typecheck.tsbuildinfo';
+const MONACO_TSBUILDINFO = path.join('.build', 'tsconfig.monaco.typecheck.tsbuildinfo');
 
 const sha256 = value => createHash('sha256').update(value).digest('hex');
 const git = (...args) => execFileSync('git', args, { encoding: 'utf8', maxBuffer: 16 << 20 }).trimEnd();
@@ -489,6 +489,12 @@ async function _hoblBatchEmitDev(src: string, out: string, projectPath: string):
 function patchTsgoBuildInfo(src) {
     let out = replaceExact(
         src,
+        "import * as path from 'path';",
+        "import * as fs from 'fs';\nimport * as path from 'path';",
+        'tsgo.ts:import-fs'
+    );
+    out = replaceExact(
+        out,
         'export function spawnTsgo(projectPath: string, config: { taskName: string; noEmit?: boolean }, onComplete?: () => Promise<void> | void): Promise<void> {',
         'export function spawnTsgo(projectPath: string, config: { taskName: string; noEmit?: boolean; tsBuildInfoFile?: string }, onComplete?: () => Promise<void> | void): Promise<void> {',
         'tsgo.ts:config-tsBuildInfoFile'
@@ -501,6 +507,7 @@ function patchTsgoBuildInfo(src) {
 `\tif (config.noEmit) {
 \t\targs.push('--noEmit');
 \t\tif (config.tsBuildInfoFile) {
+\t\t\tfs.mkdirSync(path.dirname(config.tsBuildInfoFile), { recursive: true });
 \t\t\targs.push('--tsBuildInfoFile', config.tsBuildInfoFile);
 \t\t}
 \t} else {`,
@@ -529,7 +536,7 @@ function patchDraftATsgo(src) {
 \tspawnTsgo(path.join(root, 'src', 'tsconfig.monaco.json'), {
 \t\ttaskName: 'monaco-typecheck',
 \t\tnoEmit: true,
-\t\ttsBuildInfoFile: path.join(root, 'src', 'tsconfig.monaco.typecheck.tsbuildinfo'),
+\t\ttsBuildInfoFile: path.join(root, '.build', 'tsconfig.monaco.typecheck.tsbuildinfo'),
 \t})
 );`,
         'gulpfile.editor.ts:monaco-spawnTsgo'
