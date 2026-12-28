@@ -6,10 +6,9 @@
 ##
 
 import logging
-import os
 import core.app_scenario
 from core.parameters import Params
-import time
+from utilities.open_source import nodejs_scenario
 
 class MacNodejs(core.app_scenario.Scenario):
 
@@ -20,6 +19,7 @@ class MacNodejs(core.app_scenario.Scenario):
 
     # Set default parameters
     Params.setDefault(module, 'loops', '1')
+    nodejs_scenario.register(module)
 
 
     def setUp(self):
@@ -28,36 +28,35 @@ class MacNodejs(core.app_scenario.Scenario):
         self.loops = Params.get(self.module, 'loops')
 
         self.target = f"{self.dut_exec_path}/{self.resources}"
-        self._upload(f"scenarios\\MacOS\\{self.module}\\{self.resources}", self.dut_exec_path)
-
-
-        # Test if already set up
-        if self.checkPrepStatus([self.module + self.prep_version]):
-            logging.info("Preparing for first use.")
-
-            # Create SUDO_ASKPASS helper script to automate sudo password entry
-            self._call(["zsh", f"-c \"echo '#!/bin/sh\necho {self.password}' > {self.dut_exec_path}/get_password.sh\""])
-            self._call(["zsh", f"-c \"chmod 700 {self.dut_exec_path}/get_password.sh\""])
-
-            # Copy over resources to DUT
-            logging.info(f"Uploading test files to {self.target}")
-            self._upload(f"scenarios\\MacOS\\{self.module}\\{self.resources}", self.dut_exec_path)
-
-            # Excute prep script
-            logging.info("Executing prep, this make take 10-15 minutes...")
-            try:
-                self._call(["zsh", f"{self.target}/{self.module}_prep.sh"])
-            finally:
-                self._copy_data_from_remote(self.result_dir)
-            self.createPrepStatusControlFile(self.prep_version)
+        nodejs_scenario.stage(self, 'macos', 'sh')
 
         # Call base class setUp() to dump config, call tool callbacks, and start measurment
         core.app_scenario.Scenario.setUp(self)
 
 
+    def prepare_tools(self):
+        # Create SUDO_ASKPASS helper script to automate sudo password entry
+        self._call(["zsh", f"-c \"echo '#!/bin/sh\necho {self.password}' > {self.dut_exec_path}/get_password.sh\""])
+        self._call(["zsh", f"-c \"chmod 700 {self.dut_exec_path}/get_password.sh\""])
+        args = " --tools-only" if self.aligned else ""
+        self._call(["zsh", f"{self.target}/{self.module}_prep.sh{args}"])
+
+
+    def run_aligned(self, action, loop=1):
+        args = f"--aligned {action}"
+        if action == 'build':
+            args += f" --jobs {self.jobs} --loop {loop}"
+            if self.profile:
+                args += " --profile"
+        self._call(["zsh", f"{self.target}/{self.module}_run.sh {args}"], timeout=3600)
+
+
     def runTest(self):
         for i in range(int(self.loops)):
             logging.info(f"Running loop {i + 1}")
+            if self.aligned:
+                self.run_aligned('build', i + 1)
+                continue
             self._call(["zsh", f"{self.target}/{self.module}_run.sh"])
 
 
@@ -67,6 +66,8 @@ class MacNodejs(core.app_scenario.Scenario):
         core.app_scenario.Scenario.tearDown(self)
 
         logging.info("Executing teardown script.")
+        if self.aligned:
+            return self.run_aligned('clean')
         self._call(["zsh", f"{self.target}/{self.module}_teardown.sh"])
 
     def kill(self):

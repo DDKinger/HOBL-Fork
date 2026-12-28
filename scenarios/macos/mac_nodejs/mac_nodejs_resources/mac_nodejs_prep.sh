@@ -76,14 +76,15 @@ cd $BIN_DIR || {
     exit 1
 }
 
-log "-- Downloading nodejs source code"
-curl -L "https://github.com/nodejs/node/archive/refs/tags/v25.0.0.tar.gz" -o nodejs.tar.gz
-check_status "nodejs download"
-
-log "-- Extracting nodejs"
-tar -xzf nodejs.tar.gz
-check_status "nodejs extraction"
-rm nodejs.tar.gz
+if [ "$1" != "--tools-only" ]; then
+    log "-- Downloading nodejs source code"
+    curl -L "https://github.com/nodejs/node/archive/refs/tags/v25.0.0.tar.gz" -o nodejs.tar.gz
+    check_status "nodejs download"
+    log "-- Extracting nodejs"
+    tar -xzf nodejs.tar.gz
+    check_status "nodejs extraction"
+    rm nodejs.tar.gz
+fi
 
 # Install Brew (or verify it exists at default location)
 log "-- Installing Brew"
@@ -139,12 +140,16 @@ source ~/.zprofile
 check_command "pyenv" || exit 1
 
 log "-- Installing Python 3.12.10"
-pyenv install 3.12.10 -f
+pyenv install -s 3.12.10
 check_status "Python 3.12.10 installation"
 
-log "-- Setting Python version"
-pyenv global 3.12.10
-check_status "Setting Python global version"
+if [ "$1" = "--tools-only" ]; then
+    export PYENV_VERSION=3.12.10
+else
+    log "-- Setting Python version"
+    pyenv global 3.12.10
+    check_status "Setting Python global version"
+fi
 
 # Verify Python version
 PYTHON_VERSION=$(python --version 2>&1 | awk '{print $2}')

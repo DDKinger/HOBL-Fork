@@ -6,9 +6,9 @@
 ##
 
 import logging
-import os
 import core.app_scenario
 from core.parameters import Params
+from utilities.open_source import nodejs_scenario
 from datetime import datetime
 
 class Nodejs(core.app_scenario.Scenario):
@@ -20,6 +20,7 @@ class Nodejs(core.app_scenario.Scenario):
 
     # Set default parameters
     Params.setDefault(module, 'loops', '1')
+    nodejs_scenario.register(module)
 
 
     def setUp(self):
@@ -29,30 +30,33 @@ class Nodejs(core.app_scenario.Scenario):
 
         self.target = f"{self.dut_exec_path}\\{self.resources}"
 
-        # Test if already set up
-        if self.checkPrepStatus([self.module + self.prep_version]):
-            logging.info("Preparing for first use.")
-
-            # Copy over resources to DUT
-            logging.info(f"Uploading test files to {self.target}")
-            self._upload(f"scenarios\\windows\\{self.module}\\{self.resources}", self.dut_exec_path)
-
-            # Excute prep script
-            logging.info("Executing prep, this make take 10-15 minutes...")
-            try:
-                self._call(["pwsh", f"{self.target}\\{self.module}_prep.ps1"], timeout = 3600)
-            finally:
-                self._copy_data_from_remote(self.result_dir)
-            self.createPrepStatusControlFile(self.prep_version)
+        nodejs_scenario.stage(self, 'windows', 'ps1')
 
         # Call base class setUp() to dump config, call tool callbacks, and start measurment
         core.app_scenario.Scenario.setUp(self)
+
+
+    def prepare_tools(self):
+        args = " -ToolsOnly" if self.aligned else ""
+        self._call(["pwsh", f"{self.target}\\{self.module}_prep.ps1{args}"], timeout=3600)
+
+
+    def run_aligned(self, action, loop=1):
+        args = f"-AlignedAction {action}"
+        if action == 'build':
+            args += f" -Jobs {self.jobs} -Loop {loop}"
+            if self.profile:
+                args += " -ProfileBuild"
+        self._call(["pwsh", f"{self.target}\\{self.module}_run.ps1 {args}"], timeout=3600)
 
 
     def runTest(self):
         start_time = datetime.now().astimezone().isoformat()
         for i in range(int(self.loops)):
             logging.info(f"Running loop {i + 1}")
+            if self.aligned:
+                self.run_aligned('build', i + 1)
+                continue
             self._call(["pwsh", f"{self.target}\\{self.module}_run.ps1 -startTime {start_time}"], timeout = 3600)
 
 
@@ -62,6 +66,8 @@ class Nodejs(core.app_scenario.Scenario):
         core.app_scenario.Scenario.tearDown(self)
 
         logging.info("Executing teardown script.")
+        if self.aligned:
+            return self.run_aligned('clean')
         self._call(["pwsh", f"{self.target}\\{self.module}_teardown.ps1"])
 
 

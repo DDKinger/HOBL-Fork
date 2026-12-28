@@ -105,6 +105,14 @@ check_command "pyenv" || exit 1
 check_command "python" || exit 1
 check_command "make" || exit 1
 
+if [ "$1" = "--aligned" ]; then
+    shift
+    export PYENV_VERSION=3.12.10
+    python_path=$(pyenv which python) || exit 1
+    log "Aligned Node.js: Python $python_path"
+    exec "$python_path" "$(dirname "$0")/nodejs_build.py" "$@"
+fi
+
 # Set BIN_DIR to /Users/Shared/hobl_bin
 BIN_DIR="/Users/Shared/hobl_bin"
 

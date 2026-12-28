@@ -3,7 +3,11 @@
 
 param(
     [string]$logFile = "",
-    [string]$startTime = (Get-Date).ToString("o")
+    [string]$startTime = (Get-Date).ToString("o"),
+    [ValidateSet('prepare', 'build', 'clean')][string]$AlignedAction,
+    [ValidateRange(1, 64)][int]$Jobs = 8,
+    [int]$Loop = 1,
+    [switch]$ProfileBuild
 )
 
 $scriptDrive = Split-Path -Qualifier $PSScriptRoot
@@ -117,7 +121,11 @@ function getVSVersion {
 
     try {
         $productFilter = if ($product -eq "BuildTools") { "Microsoft.VisualStudio.Product.BuildTools" } else { "Microsoft.VisualStudio.Product.Community" }
-        $instances = & $vswhere -products $productFilter -format json | ConvertFrom-Json
+        $filters = @()
+        if ($AlignedAction) {
+            $filters = @('-version', '[17.6,18.0)', '-requires', 'Microsoft.VisualStudio.Component.VC.Llvm.ClangToolset')
+        }
+        $instances = & $vswhere -products $productFilter @filters -format json | ConvertFrom-Json
 
         if ($instances) {
             $instance = $instances | Select-Object -First 1
@@ -171,11 +179,31 @@ cmd /c "`"$vsDevCmd`" $vsDevCmdArgs && set" | ForEach-Object {
         [System.Environment]::SetEnvironmentVariable($matches[1], $matches[2], 'Process')
     }
 }
+if ($AlignedAction -and $LASTEXITCODE -ne 0) {
+    " ERROR - VsDevCmd failed with exit code $LASTEXITCODE" | log
+    exit 1
+}
 "Visual Studio Developer Command environment initialized" | log
 
 # Setup pyenv environment
 $pyenvRoot = "$env:USERPROFILE\.pyenv"
 $env:PATH = "$pyenvRoot\pyenv-win\bin;$pyenvRoot\pyenv-win\shims;$env:PATH"
+
+if ($AlignedAction) {
+    $ErrorActionPreference = 'Stop'
+    $env:PYENV_VERSION = $pythonVersion
+    $pythonPath = (pyenv which python).Trim()
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $pythonPath -PathType Leaf)) {
+        throw " ERROR - Missing pyenv Python $pythonVersion"
+    }
+    $env:PYTHON = $pythonPath
+    $env:PATH = "$(Split-Path $pythonPath -Parent);$env:PATH"
+    "Aligned Node.js: Python $pythonPath, VS $($vsInfo.Version), target $arch_version" | log
+    $buildArgs = @($AlignedAction, '--jobs', $Jobs, '--loop', $Loop)
+    if ($ProfileBuild) { $buildArgs += '--profile' }
+    & $pythonPath "$PSScriptRoot\nodejs_build.py" @buildArgs
+    exit $LASTEXITCODE
+}
 
 # Navigate to nodejs build directory
 cd "$scriptDrive\hobl_bin\nodejs\node-25.0.0"

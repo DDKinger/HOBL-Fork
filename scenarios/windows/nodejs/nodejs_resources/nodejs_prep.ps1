@@ -2,7 +2,8 @@
 # Licensed under the MIT license. See LICENSE file in the project root for full license information.
 
 param(
-    [string]$logFile = ""
+    [string]$logFile = "",
+    [switch]$ToolsOnly
 )
 
 $scriptDrive = Split-Path -Qualifier $PSScriptRoot
@@ -452,27 +453,18 @@ $Env:Path = [System.Environment]::GetEnvironmentVariable("Path", "Machine") + ";
 
 Set-Location "$scriptDrive\hobl_bin"
 
-# Clone Node.js version 25.0.0 with all submodules
-# "Cloning Node.js v25.0.0 repository (this may take a few minutes)..." | log
-# & git clone --depth 1 --branch v24.10.0 https://github.com/nodejs/node.git
-# & git clone --depth 1 https://github.com/nodejs/node.git
-# cd .\node
-# git fetch --tags
-# git checkout tags/v25.0.0 -b v25.0.0-branch
-# git submodule update --init --depth 1 --recursive
-
-# Download nodejs zipped source code
-"-- Downloading git repo" | log
-Set-Location "$scriptDrive\hobl_bin"
-Invoke-WebRequest -Uri "https://github.com/nodejs/node/archive/refs/tags/v25.0.0.zip" -OutFile "./nodejs.zip" -UseBasicParsing
-
-"-- Unzip Nodejs" | log
-Set-Location "$scriptDrive\hobl_bin"
-Expand-Archive -Path .\nodejs.zip -DestinationPath .\nodejs -Force
+if (-not $ToolsOnly) {
+    "-- Downloading git repo" | log
+    Invoke-WebRequest -Uri "https://github.com/nodejs/node/archive/refs/tags/v25.0.0.zip" -OutFile "./nodejs.zip" -UseBasicParsing
+    "-- Unzip Nodejs" | log
+    Expand-Archive -Path .\nodejs.zip -DestinationPath .\nodejs -Force
+}
 
 
 "-- Installing python environment" | log
-Invoke-WebRequest -UseBasicParsing -Uri "https://raw.githubusercontent.com/pyenv-win/pyenv-win/master/pyenv-win/install-pyenv-win.ps1" -OutFile "./install-pyenv-win.ps1"; &"./install-pyenv-win.ps1"
+if (-not $ToolsOnly -or -not (Get-Command pyenv -ErrorAction SilentlyContinue)) {
+    Invoke-WebRequest -UseBasicParsing -Uri "https://raw.githubusercontent.com/pyenv-win/pyenv-win/master/pyenv-win/install-pyenv-win.ps1" -OutFile "./install-pyenv-win.ps1"; &"./install-pyenv-win.ps1"
+}
 $Env:Path = [System.Environment]::GetEnvironmentVariable("Path", "Machine") + ";" + [System.Environment]::GetEnvironmentVariable("Path", "User")
 
 # --- Install Python via pyenv (conditional — DO NOT use -f) ---
@@ -488,7 +480,9 @@ if ($installedVersions -notcontains $pythonVersion) {
 } else {
     "Python $pythonVersion already installed via pyenv — preserving existing install" | log
 }
-pyenv versions; pyenv global $pythonVersion; pyenv versions
+if (-not $ToolsOnly) {
+    pyenv versions; pyenv global $pythonVersion; pyenv versions
+}
 
 
 "-- nodejs prep completed" | log
