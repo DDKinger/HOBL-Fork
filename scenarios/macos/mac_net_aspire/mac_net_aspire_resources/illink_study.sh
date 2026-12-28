@@ -34,7 +34,7 @@ prepare_illink_row() {
     fi
     if [ "$LOOP" = 1 ]; then
         ./dotnet.sh build-server shutdown || return 1
-        printf 'loop,illink_analyzers,build_real,compiler_sha256\n' > "$LOG_DIR/mac_net_aspire_illink.trace" || return 1
+        printf 'loop,illink_analyzers,build_real,compiler_sha256\n' > "$ILLINK_TRACE" || return 1
     fi
 }
 

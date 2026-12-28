@@ -18,3 +18,14 @@ Plan 22513. `mac_net_aspire_illink.trace` records loop, arm, wall seconds and
 compiler hash; `mac_net_aspire_illink_<loop>.inputs` lists distinct analyzer inputs.
 These are input checks, not analyzer execution profiles. Exclude loop 1 **per row**.
 Compare with stock-server Windows rows, not a Roslyn-patched combination.
+
+## Separate CPU and binlog profiles
+
+Add `mac_net_aspire:cpu_account=1` to an explicit `illink_analyzers=stock` or `new`
+row. The repository-local runtime starts the same sampler as on Windows after
+clean/restore, waits for readiness and stops it immediately after the timed build.
+The profile trace is `mac_net_aspire_illink_profile.trace`. Use `cpu_account/loopN.json`
+and the adjacent role/process/sample CSVs, not `/usr/bin/time` user+sys for reused
+servers. With `mac_net_aspire:binlog=1` match `mac_net_aspire_build_loopN.binlog`.
+Discard loop 1; check window, coverage and warnings before comparing process roles.
+Keep binlogs and process command lines internal. Never mix profiles with timed rows.

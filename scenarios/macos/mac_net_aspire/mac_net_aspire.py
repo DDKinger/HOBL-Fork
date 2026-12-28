@@ -21,6 +21,8 @@ class MacNetAspire(core.app_scenario.Scenario):
     # Set default parameters
     Params.setDefault(module, 'loops', '4')
     Params.setDefault(module, 'binlog', '0', desc="Collect an MSBuild binary log for each build (adds overhead).", valOptions=['0', '1'])
+    Params.setDefault(module, 'cpu_account', '0', desc="Collect per-build process CPU seconds on matched ILLink rows.",
+                      valOptions=['0', '1'])
     Params.setDefault(module, 'illink_analyzers', '',
                       desc="Lab only: matched stock or pinned preview ILLink analyzer inputs. Empty keeps ordinary runs unchanged.",
                       valOptions=['', 'stock', 'new'])
@@ -34,6 +36,10 @@ class MacNetAspire(core.app_scenario.Scenario):
         self.illink = Params.get(self.module, 'illink_analyzers')
         if self.illink not in ('', 'stock', 'new') or int(self.loops) < 1:
             raise ValueError("Expected a positive loop count and empty, stock or new illink_analyzers")
+        cpu = Params.get(self.module, 'cpu_account')
+        if cpu not in ('0', '1') or (cpu == '1' and not self.illink):
+            raise ValueError("cpu_account must be 0 or 1; profiling requires illink_analyzers=stock or new")
+        self.cpu_account = cpu == '1'
 
         self.target = f"{self.dut_exec_path}/{self.resources}"
 
@@ -74,6 +80,8 @@ class MacNetAspire(core.app_scenario.Scenario):
             run_args = " --binlog" if self.binlog else ""
             if self.illink:
                 run_args += f" --illink-analyzers {self.illink} --loop {i + 1}"
+            if self.cpu_account:
+                run_args += " --cpu-account"
             logging.info(f"Running loop {i + 1}")
             self._call(["zsh", f"{self.target}/{self.module}_run.sh{run_args}"])
 

@@ -7,11 +7,14 @@ METRICS_FILE="$LOG_DIR/mac_net_aspire_results.csv"
 LOG_FILE="$LOG_DIR/mac_net_aspire_run.log"
 
 BINLOG_ENABLED=0
+CPU_ACCOUNT=0
+ILLINK_TRACE="$LOG_DIR/mac_net_aspire_illink.trace"
 ILLINK_MODE=""
 LOOP=""
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --binlog) BINLOG_ENABLED=1 ;;
+        --cpu-account) CPU_ACCOUNT=1 ;;
         --illink-analyzers) ILLINK_MODE="${2:?Missing analyzer choice}"; shift ;;
         --loop) LOOP="${2:?Missing loop number}"; shift ;;
         *) echo " ERROR - Unexpected argument: $1"; exit 1 ;;
@@ -145,7 +148,11 @@ if [ ! -f "dotnet.sh" ]; then
 fi
 log "✓ dotnet.sh found"
 
-if [ -n "$ILLINK_MODE$LOOP" ]; then
+if [ "$CPU_ACCOUNT" = 1 ]; then
+    ILLINK_TRACE="$LOG_DIR/mac_net_aspire_illink_profile.trace"
+    . "$SCRIPT_DIR/cpu_account.sh" || exit 1
+fi
+if [ -n "$ILLINK_MODE$LOOP" ] || [ "$CPU_ACCOUNT" = 1 ]; then
     . "$SCRIPT_DIR/illink_study.sh" || exit 1
     prepare_illink_row || exit 1
 fi
@@ -183,6 +190,13 @@ fi
 set -- build Aspire.slnx --no-restore
 if [ "$BINLOG_ENABLED" -eq 1 ]; then
     BINLOG_FILE="$LOG_DIR/mac_net_aspire_build_$(date +%Y%m%d_%H%M%S)_$$.binlog"
+    if [ "$CPU_ACCOUNT" = 1 ]; then
+        BINLOG_FILE="$LOG_DIR/mac_net_aspire_build_loop$LOOP.binlog"
+        if [ -e "$BINLOG_FILE" ]; then
+            log " ERROR - Refusing to overwrite $BINLOG_FILE"
+            exit 1
+        fi
+    fi
     set -- "$@" "/bl:$BINLOG_FILE"
     log "-- Binary logging enabled (adds build overhead): $BINLOG_FILE"
 fi
@@ -194,7 +208,22 @@ log "-- net_aspire build started"
 # Without redirection, stdout goes only to the RPC buffer and is lost on timeout.
 BUILD_LOG="$LOG_DIR/mac_net_aspire_build.log"
 log "-- Build output: $BUILD_LOG"
+if [ "$CPU_ACCOUNT" = 1 ]; then
+    trap 'cleanup_cpu_account' EXIT
+    trap 'exit 1' HUP INT TERM
+    start_cpu_account || exit 1
+fi
 /usr/bin/time -p -o "$LOG_DIR/mac_net_aspire_build_time.log" ./dotnet.sh "$@" > "$BUILD_LOG" 2>&1
+BUILD_EXIT=$?
+if [ "$CPU_ACCOUNT" = 1 ]; then
+    stop_cpu_account || exit 1
+    trap - EXIT HUP INT TERM
+    if [ "$BINLOG_ENABLED" = 1 ] && [ ! -s "$BINLOG_FILE" ]; then
+        log " ERROR - Missing or empty binlog: $BINLOG_FILE"
+        exit 1
+    fi
+fi
+[ "$BUILD_EXIT" -eq 0 ]
 check_status "Building .NET Aspire"
 
 if [ -n "$ILLINK_MODE" ]; then
@@ -231,7 +260,7 @@ EOF
 check_status "Writing build metrics"
 
 if [ -n "$ILLINK_MODE" ]; then
-    printf '%s,%s,%s,%s\n' "$LOOP" "$ILLINK_MODE" "$build_real" "$SERVER_HASH" >> "$LOG_DIR/mac_net_aspire_illink.trace" || exit 1
+    printf '%s,%s,%s,%s\n' "$LOOP" "$ILLINK_MODE" "$build_real" "$SERVER_HASH" >> "$ILLINK_TRACE" || exit 1
 fi
 
 log "✓ Metrics saved to: $METRICS_FILE"
