@@ -111,6 +111,27 @@ Diagnostic rows fail on missing or unexpected versions. Compare warnings and out
 across cells before interpreting performance. Exclude diagnostic rows (separate
 `net_aspire_factorial_diagnostic.trace`) and all failed tasks from timing.
 
+### Matched CPU and binlog profiles
+
+`net_aspire:factorial=profile` keeps the timing row's process and input checks without
+`ReportAnalyzer` or verbose console logging. Set `net_aspire:cpu_account=1` and/or
+`net_aspire:binlog=1`. Use the explicit OS drive, `roslyn_variant=B`, `illink_analyzers=new`,
+one compiler server, default protection and pool, no request log. The server DLL and
+exclusive-use requirements for B still apply.
+
+The sampler covers `dotnet build` only, not clean/restore. Match `cpu_account/loopN.json`,
+the role/process/sample CSVs and `cpu_account/markers.ndjson` to the recorded binlog name.
+Discard loop 1, check `stop_reason`, coverage, warnings and sampling window against the
+markers. Profile rows write `net_aspire_factorial_profile.trace`, not timing samples.
+
+Optional `net_aspire:wpr_cpu=1` requires CPU accounting, at least two loops, `global:trace=0`
+and no HOBL trace providers (explicitly omit `power_light` and `etl_trace`). It uses an
+isolated WPR instance only around the final build. Reserve space for a multi-GB ETL and
+merge time. `net_aspire_cpu_loopN.etl` contains CPU samples, CSwitch/ReadyThread stacks,
+CLR threading/contended locks, rundown and phase markers. Check lost events and sampling
+coverage before interpreting stacks. Exclude the WPR loop from cross-platform CPU means.
+Keep binlogs and process command lines internal.
+
 ### Power comparison
 
 For the AC-only power comparison, add the `ppm_core_parking_epp_sched` tool on top of Best

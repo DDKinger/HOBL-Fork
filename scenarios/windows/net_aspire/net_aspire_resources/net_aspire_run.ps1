@@ -5,10 +5,15 @@ param(
     [string]$logFile = "",
     [string]$startTime = (Get-Date).ToString("o"),
     [switch]$binlog,
-    [ValidateSet('off', 'timing', 'diagnostic')][string]$Factorial = 'off',
+    [ValidateSet('off', 'timing', 'diagnostic', 'profile')][string]$Factorial = 'off',
+    [switch]$WprCpu,
     [ValidateRange(0, 2147483647)][int]$DiagnosticLoop = 0,
     [string]$WorkloadDrive = ""
 )
+
+if ($WprCpu -and ($Factorial -ne 'profile' -or $DiagnosticLoop -lt 2)) {
+    throw ' ERROR - WPR requires a warm profile loop.'
+}
 
 # Require PowerShell > 7
 $required = [version]"7.0"
@@ -193,45 +198,63 @@ $buildArgs = @("build", "Aspire.slnx", "--no-restore")
 if ($Factorial -eq 'diagnostic') {
     $buildArgs += '-p:ReportAnalyzer=true', '-v:d', '--tl:off'
     $traceFile = Join-Path $logDir 'net_aspire_factorial_diagnostic.trace'
+} elseif ($Factorial -eq 'profile') {
+    $traceFile = Join-Path $logDir 'net_aspire_factorial_profile.trace'
 }
+$binlogFile = $null
 if ($binlog) {
-    $binlogFile = Join-Path "$scriptDrive\hobl_data" "net_aspire_build_$(Get-Date -Format 'yyyyMMdd_HHmmss_fffffff').binlog"
+    if ($Factorial -eq 'profile' -and $DiagnosticLoop) {
+        $binlogFile = Join-Path $logDir "net_aspire_build_loop$DiagnosticLoop.binlog"
+        if (Test-Path -LiteralPath $binlogFile) { throw " ERROR - Refusing to overwrite $binlogFile" }
+    } else {
+        $binlogFile = Join-Path "$scriptDrive\hobl_data" "net_aspire_build_$(Get-Date -Format 'yyyyMMdd_HHmmss_fffffff').binlog"
+    }
     $buildArgs += "-bl:$binlogFile"
     "-- Binary logging enabled (adds build overhead): $binlogFile" | log
 }
 
 "-- Build command: dotnet $($buildArgs -join ' ')" | log
-if ($DiagnosticLoop) {
-    . "$PSScriptRoot\net_aspire_diagnostics.ps1"
-    $account = Start-AspireCpuAccount $dotnetCmd.Source $DiagnosticLoop
-}
-"-- net_aspire build started" | log
-Write-RunPhaseMarker "phase.run_prep.end"
-Write-RunPhaseMarker "phase.run_build.start"
-
+$account = $trace = $null
 try {
+    if ($DiagnosticLoop) {
+        . "$PSScriptRoot\net_aspire_diagnostics.ps1"
+        if ($WprCpu) { $trace = Start-AspireCpuTrace $logDir $DiagnosticLoop }
+        $account = Start-AspireCpuAccount $dotnetCmd.Source $DiagnosticLoop $logDir
+    }
+    "-- net_aspire build started" | log
+    Write-RunPhaseMarker "phase.run_prep.end"
+    Write-RunPhaseMarker "phase.run_build.start"
     if ($DiagnosticLoop) { $begin = [DateTimeOffset]::UtcNow }
     $buildDuration = Measure-Command {
         dotnet @buildArgs > "$logDir\net_aspire_build.log" 2>&1
     }
     $buildExit = $LASTEXITCODE
 } finally {
-    if ($DiagnosticLoop) {
-        $end = [DateTimeOffset]::UtcNow
-        Stop-AspireCpuAccount $account
+    try {
+        if ($account) {
+            $end = [DateTimeOffset]::UtcNow
+            if ($trace) { Write-RunPhaseMarker "phase.run_build.end" }
+            Stop-AspireCpuAccount $account
+        }
+    } finally {
+        if ($trace) { Stop-AspireCpuTrace $trace }
     }
 }
 check($buildExit)
+if ($binlog -and $Factorial -eq 'profile' -and !(Get-Item -LiteralPath $binlogFile -ErrorAction Stop).Length) {
+    throw " ERROR - Empty binlog: $binlogFile"
+}
 if ($DiagnosticLoop) {
     $kind = if ($DiagnosticLoop -eq 1) { 'warmup' } else { 'measure' }
+    $markerDir = if ($Factorial -eq 'profile') { Join-Path $logDir 'cpu_account' } else { $env:RoslynCommandLineLogFile }
     @{ name='aspire'; kind=$kind; n=$DiagnosticLoop; start=$begin.ToString('o'); end=$end.ToString('o')
-       secs=$buildDuration.TotalSeconds } | ConvertTo-Json -Compress |
-        Add-Content -LiteralPath "$env:RoslynCommandLineLogFile\markers.ndjson" -Encoding utf8
+       secs=$buildDuration.TotalSeconds; binlog=[IO.Path]::GetFileName($binlogFile); wpr=[bool]$trace } | ConvertTo-Json -Compress |
+        Add-Content -LiteralPath "$markerDir\markers.ndjson" -Encoding utf8
 }
 
 $buildTime = [math]::Round($buildDuration.TotalSeconds, 2)
 "-- net_aspire build completed in ${buildTime}s" | log
-Write-RunPhaseMarker "phase.run_build.end"
+if (!$trace) { Write-RunPhaseMarker "phase.run_build.end" }
 Write-RunPhaseMarker "phase.run_results.start"
 
 # ============================================================================

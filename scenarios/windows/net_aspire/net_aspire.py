@@ -34,8 +34,12 @@ class NetAspire(core.app_scenario.Scenario):
     Params.setDefault(module, 'illink_analyzers', 'default', desc="Lab only: use the pinned ILLink analyzer pair.",
                       valOptions=['default', 'new'])
     Params.setDefault(module, 'factorial', 'off',
-                      desc="Lab only: matched Roslyn x ILLink timing or separate compiler analyzer diagnostics.",
-                      valOptions=['off', 'timing', 'diagnostic'])
+                      desc="Lab only: matched timing, analyzer diagnostics, or profiling without ReportAnalyzer.",
+                      valOptions=['off', 'timing', 'diagnostic', 'profile'])
+    Params.setDefault(module, 'cpu_account', '0', desc="Profile mode: collect process CPU seconds around each build.",
+                      valOptions=['0', '1'])
+    Params.setDefault(module, 'wpr_cpu', '0', desc="Profile mode: additionally trace the last warm build with WPR.",
+                      valOptions=['0', '1'])
     Params.setDefault(module, 'defender_exclusion', '0',
                       desc="Lab only: temporarily exclude the Aspire, NuGet and dotnet directories.",
                       valOptions=['0', '1'])
@@ -68,6 +72,8 @@ class NetAspire(core.app_scenario.Scenario):
         self.experiment_args = ""
         for option, switch in [('defender_exclusion', '-DefenderExclusion'),
                                ('roslyn_log', '-RoslynLog'),
+                               ('cpu_account', '-CpuAccount'),
+                               ('wpr_cpu', '-WprCpu'),
                                ('msbuild_windows_threadpool', '-MSBuildWindowsThreadPool')]:
             value = Params.get(self.module, option)
             if value not in ('0', '1'):
@@ -83,15 +89,27 @@ class NetAspire(core.app_scenario.Scenario):
         if analyzers == 'new':
             self.experiment_args += " -NewILLink"
         self.factorial = Params.get(self.module, 'factorial')
-        if self.factorial not in ('off', 'timing', 'diagnostic'):
+        if self.factorial not in ('off', 'timing', 'diagnostic', 'profile'):
             self.fail("Invalid net_aspire:factorial mode")
+        cpu_account = Params.get(self.module, 'cpu_account') == '1'
+        if cpu_account and self.factorial != 'profile':
+            self.fail("cpu_account=1 requires factorial=profile")
+        if self.factorial == 'profile' and not (cpu_account or self.binlog):
+            self.fail("factorial=profile requires cpu_account=1 or binlog=1")
+        if Params.get(self.module, 'wpr_cpu') == '1':
+            tools = set((Params.get('global', 'tools') or '').replace(',', ' ').split())
+            non_tracing_tools = {'auto_recharge', 'display', 'audio_volume', 'run_report', 'power_mode'}
+            if (not cpu_account or int(self.loops) < 2 or Params.get('global', 'trace') != '0'
+                    or Params.getCalculated('trace_providers').strip()
+                    or not tools.issubset(non_tracing_tools)):
+                self.fail("wpr_cpu requires cpu_account=1, two or more loops, global:trace=0 and no competing trace tool")
         if self.factorial != 'off':
             if (not drive or self.roslyn not in ('A', 'B') or shards != '1' or
                     any(Params.get(self.module, key) != '0' for key in
                         ('defender_exclusion', 'msbuild_windows_threadpool', 'roslyn_log'))):
                 self.fail("Factorial rows require an explicit OS drive, A/B, one server, default protection and pool, no request log")
             if self.binlog and self.factorial == 'timing':
-                self.fail("Only factorial diagnostic rows can collect binlogs")
+                self.fail("Factorial timing rows cannot collect binlogs")
         payloads = {'A': None, 'B': 'VBCSCompiler.dll', 'C': 'roslyn-main.zip'}
         if self.roslyn not in payloads:
             self.fail("net_aspire:roslyn_variant must be A, B or C")

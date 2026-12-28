@@ -9,7 +9,9 @@ param(
     [switch]$RoslynLog,
     [switch]$FourShards,
     [switch]$NewILLink,
-    [ValidateSet('off', 'timing', 'diagnostic')][string]$Factorial = 'off',
+    [ValidateSet('off', 'timing', 'diagnostic', 'profile')][string]$Factorial = 'off',
+    [switch]$CpuAccount,
+    [switch]$WprCpu,
     [switch]$DefenderExclusion,
     [switch]$MSBuildWindowsThreadPool,
     [string]$WorkloadDrive = ""
@@ -147,6 +149,10 @@ try {
     if (!$acquired) { throw ' ERROR - Another Roslyn experiment is running.' }
     Restore-AspireStudy
     if ($Variant -eq 'Recover') { return }
+    if (($CpuAccount -and $Factorial -ne 'profile') -or ($WprCpu -and (!$CpuAccount -or $Loops -lt 2)) -or
+        ($Factorial -eq 'profile' -and !$CpuAccount -and !$Binlog)) {
+        throw ' ERROR - Invalid profile options: request CPU accounting and/or binlogs; WPR needs CPU accounting and a warm loop.'
+    }
     if ($Factorial -ne 'off') {
         . "$PSScriptRoot\net_aspire_factorial.ps1"
         if (!$WorkloadDrive -or $WorkloadDrive -ne $env:SystemDrive -or $Variant -notin 'A', 'B' -or
@@ -214,11 +220,11 @@ try {
     $lastCpu = 0
     foreach ($round in 1..$Loops) {
         Write-Host "-- Running loop $round"
-        $diagnosticLoop = if ($RoslynLog) { $round } else { 0 }
+        $diagnosticLoop = if ($RoslynLog -or $CpuAccount) { $round } else { 0 }
         try {
             if ($DefenderExclusion) { Add-AspirePaths }
             & "$PSScriptRoot\net_aspire_run.ps1" -startTime $StartTime -binlog:$Binlog -WorkloadDrive $WorkloadDrive `
-                -DiagnosticLoop $diagnosticLoop -Factorial $Factorial
+                -DiagnosticLoop $diagnosticLoop -Factorial $Factorial -WprCpu:($WprCpu -and $round -eq $Loops)
             if ($LASTEXITCODE) { throw " ERROR - Aspire run failed at loop $round." }
         } finally {
             if ($DefenderExclusion) { Restore-AspirePaths }
