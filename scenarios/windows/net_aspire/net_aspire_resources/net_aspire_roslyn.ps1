@@ -12,6 +12,8 @@ param(
     [ValidateSet('off', 'timing', 'diagnostic', 'profile')][string]$Factorial = 'off',
     [switch]$CpuAccount,
     [switch]$WprCpu,
+    [ValidateSet('off', '0', '65536')][string]$MSBuildBatch = 'off',
+    [switch]$IpcCounts,
     [switch]$DefenderExclusion,
     [switch]$MSBuildWindowsThreadPool,
     [string]$WorkloadDrive = ""
@@ -142,15 +144,30 @@ Write-Host "-- Roslyn variant $Variant, dotnet: $dotnet"
 . "$PSScriptRoot\net_aspire_compiler.ps1"
 
 $factorialActive = $false
+$ipcActive = $MSBuildBatch -ne 'off'
+$privateHost = ''
+$ipcReady = $false
 $lock = [Threading.Mutex]::new($false, 'Global\HOBL_net_aspire_roslyn')
 try {
     try { $acquired = $lock.WaitOne(0) }
     catch [Threading.AbandonedMutexException] { $acquired = $true }
     if (!$acquired) { throw ' ERROR - Another Roslyn experiment is running.' }
-    Restore-AspireStudy
+    if ($ipcActive) {
+        if ($Variant -ne 'B' -or !$NewILLink -or $Binlog -or $WprCpu -or $Loops -lt 2 -or
+            $Factorial -notin 'profile','timing' -or ($IpcCounts -and $CpuAccount) -or
+            (($IpcCounts -or $CpuAccount) -ne ($Factorial -eq 'profile'))) {
+            throw ' ERROR - IPC requires separate B/new packet, timing or CPU-only rows.'
+        }
+        foreach ($file in $pending, $pathsPending, $msbuildPending, $shardPending) {
+            if (Test-Path -LiteralPath $file) { throw " ERROR - Pending recovery before IPC: $file" }
+        }
+    } else {
+        if ($IpcCounts) { throw ' ERROR - IPC counts require a private batch budget.' }
+        Restore-AspireStudy
+    }
     if ($Variant -eq 'Recover') { return }
     if (($CpuAccount -and $Factorial -ne 'profile') -or ($WprCpu -and (!$CpuAccount -or $Loops -lt 2)) -or
-        ($Factorial -eq 'profile' -and !$CpuAccount -and !$Binlog)) {
+        ($Factorial -eq 'profile' -and !$CpuAccount -and !$Binlog -and !$IpcCounts)) {
         throw ' ERROR - Invalid profile options: request CPU accounting and/or binlogs; WPR needs CPU accounting and a warm loop.'
     }
     if ($Factorial -ne 'off') {
@@ -162,6 +179,16 @@ try {
         }
     }
     $layout = Initialize-AspireWorkload $WorkloadDrive
+    if ($ipcActive) {
+        . "$PSScriptRoot\net_aspire_ipc.ps1"
+        $privateHost = Use-AspireIpcSdk $layout $dotnet $MSBuildBatch -Create
+        $dotnet = $privateHost
+        $sdkDir = Join-Path (Split-Path $dotnet) 'sdk\11.0.100'
+        $config = "$sdkDir\MSBuild.runtimeconfig.json"
+        $stock = "$sdkDir\Roslyn\bincore\VBCSCompiler.dll"
+        if ($IpcCounts) { $env:HOBL_MSBUILD_IPC_COUNTS = '1' }
+        $ipcReady = $true
+    }
     Set-Location -LiteralPath $layout.Source
     $revision = git rev-parse HEAD
     if ($LASTEXITCODE -or $revision -ne $aspireCommit) {
@@ -171,7 +198,7 @@ try {
     $version = & $dotnet --version
     if ($LASTEXITCODE -or $version -ne '11.0.100') { throw " ERROR - Expected .NET SDK 11.0.100, found $version." }
     $original = Get-Hash $stock
-    if ($original -notin $stockHashes) { throw " ERROR - Unexpected SDK compiler server: $stock" }
+    if (!$ipcActive -and $original -notin $stockHashes) { throw " ERROR - Unexpected SDK compiler server: $stock" }
     if (($FourShards -or $NewILLink) -and ($RoslynLog -or $Variant -eq 'C')) {
         throw ' ERROR - Sharding and ILLink studies require stock or server-only Roslyn without logging.'
     }
@@ -199,7 +226,8 @@ try {
     if ($Variant -eq 'B') {
         $server = $stock
         $expected = $patchHash
-        Install-CompilerServer
+        if ($ipcActive) { Stop-CompilerServer $stock }
+        else { Install-CompilerServer }
     } elseif ($Variant -eq 'C') {
         $server = Use-RoslynMain
         $expected = $mainHash
@@ -221,10 +249,12 @@ try {
     foreach ($round in 1..$Loops) {
         Write-Host "-- Running loop $round"
         $diagnosticLoop = if ($RoslynLog -or $CpuAccount) { $round } else { 0 }
+        $ipcLoop = if ($IpcCounts) { $round } else { 0 }
         try {
             if ($DefenderExclusion) { Add-AspirePaths }
             & "$PSScriptRoot\net_aspire_run.ps1" -startTime $StartTime -binlog:$Binlog -WorkloadDrive $WorkloadDrive `
-                -DiagnosticLoop $diagnosticLoop -Factorial $Factorial -WprCpu:($WprCpu -and $round -eq $Loops)
+                -DiagnosticLoop $diagnosticLoop -Factorial $Factorial -WprCpu:($WprCpu -and $round -eq $Loops) `
+                -PrivateHost $privateHost -IpcLoop $ipcLoop
             if ($LASTEXITCODE) { throw " ERROR - Aspire run failed at loop $round." }
         } finally {
             if ($DefenderExclusion) { Restore-AspirePaths }
@@ -251,6 +281,14 @@ try {
         }
         $cpu = $proc.CPU
         if ($factorialActive) { Write-FactorialEvidence $block $proc $round }
+        if ($ipcActive) {
+            $nodes = @(Get-AspireMSBuild)
+            $workers = @($nodes | Where-Object { $_.CommandLine -match '/nodemode:1\b' })
+            if ($workers.Count -ne 19 -or @($nodes | Where-Object { $_.CommandLine -match '/nodemode:8\b' }).Count -ne 1) {
+                throw ' ERROR - IPC experiment requires 19 private N1X workers and one server.'
+            }
+            Write-AspireIpcEvidence $workers.ProcessId $round $MSBuildBatch $IpcCounts
+        }
         if ($cpu -le $lastCpu) { throw " ERROR - No compiler server activity at loop $round." }
         Write-Host "-- Roslyn $Variant PID=$($proc.Id) CPU seconds=$([math]::Round($cpu - $lastCpu, 2))"
         $lastCpu = $cpu
@@ -270,7 +308,8 @@ try {
                 Stop-AspireMSBuild
             }
         } finally {
-            if ($acquired) { Restore-AspireStudy }
+            if ($acquired -and !$ipcActive) { Restore-AspireStudy }
+            if ($acquired -and $ipcReady) { Stop-CompilerServer $stock }
             if ($acquired -and $Variant -eq 'C' -and $server) { Stop-CompilerServer $server }
         }
     } finally {

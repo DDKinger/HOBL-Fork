@@ -40,6 +40,10 @@ class NetAspire(core.app_scenario.Scenario):
                       valOptions=['0', '1'])
     Params.setDefault(module, 'wpr_cpu', '0', desc="Profile mode: additionally trace the last warm build with WPR.",
                       valOptions=['0', '1'])
+    Params.setDefault(module, 'msbuild_batch', 'off', desc="Lab only: private MSBuild log packet budget in bytes.",
+                      valOptions=['off', '0', '65536'])
+    Params.setDefault(module, 'ipc_counts', '0', desc="Lab only: collect worker packet/write counts instead of timing.",
+                      valOptions=['0', '1'])
     Params.setDefault(module, 'defender_exclusion', '0',
                       desc="Lab only: temporarily exclude the Aspire, NuGet and dotnet directories.",
                       valOptions=['0', '1'])
@@ -50,6 +54,8 @@ class NetAspire(core.app_scenario.Scenario):
     def _recover_roslyn(self):
         if any(self._check_remote_file_exists(f"net_aspire_{name}.pending")
                for name in ('roslyn', 'paths', 'msbuild', 'shards')):
+            if self.ipc_batch != 'off':
+                self.fail("Resolve pending SDK or protection changes before private IPC experiments")
             self._call(["pwsh", f"{self.target}\\net_aspire_roslyn.ps1 -Variant Recover"])
 
 
@@ -92,10 +98,28 @@ class NetAspire(core.app_scenario.Scenario):
         if self.factorial not in ('off', 'timing', 'diagnostic', 'profile'):
             self.fail("Invalid net_aspire:factorial mode")
         cpu_account = Params.get(self.module, 'cpu_account') == '1'
+        self.ipc_batch = Params.get(self.module, 'msbuild_batch')
+        counts = Params.get(self.module, 'ipc_counts')
+        if self.ipc_batch not in ('off', '0', '65536') or counts not in ('0', '1'):
+            self.fail("Invalid MSBuild IPC settings")
+        if self.ipc_batch != 'off':
+            tools = set((Params.get('global', 'tools') or '').replace(',', ' ').split())
+            if (self.roslyn != 'B' or analyzers != 'new' or self.binlog or int(self.loops) < 2
+                    or Params.get('global', 'trace') != '0' or Params.getCalculated('trace_providers').strip()
+                    or not tools.issubset({'auto_recharge', 'display', 'audio_volume', 'run_report', 'power_mode'})
+                    or Params.get(self.module, 'wpr_cpu') != '0'
+                    or (self.factorial, counts, cpu_account) not in (
+                        ('timing', '0', False), ('profile', '1', False), ('profile', '0', True))):
+                self.fail("IPC requires B/new and separate timing, packet-count or CPU-only rows, without tracing")
+            self.experiment_args += f" -MSBuildBatch {self.ipc_batch}"
+            if counts == '1':
+                self.experiment_args += " -IpcCounts"
+        elif counts == '1':
+            self.fail("ipc_counts requires a private msbuild_batch budget")
         if cpu_account and self.factorial != 'profile':
             self.fail("cpu_account=1 requires factorial=profile")
-        if self.factorial == 'profile' and not (cpu_account or self.binlog):
-            self.fail("factorial=profile requires cpu_account=1 or binlog=1")
+        if self.factorial == 'profile' and not (cpu_account or self.binlog or counts == '1'):
+            self.fail("factorial=profile requires cpu_account=1, binlog=1 or ipc_counts=1")
         if Params.get(self.module, 'wpr_cpu') == '1':
             tools = set((Params.get('global', 'tools') or '').replace(',', ' ').split())
             non_tracing_tools = {'auto_recharge', 'display', 'audio_volume', 'run_report', 'power_mode'}
@@ -131,6 +155,8 @@ class NetAspire(core.app_scenario.Scenario):
 
         # Test if already set up
         if self.checkPrepStatus([self.module + prep_suffix]):
+            if self.ipc_batch != 'off':
+                self.fail("Private IPC rows require an already prepared workload; refusing system SDK prep")
             logging.info("Preparing for first use.")
 
             # Excute prep script
@@ -170,7 +196,8 @@ class NetAspire(core.app_scenario.Scenario):
         core.app_scenario.Scenario.tearDown(self)
 
         logging.info("Executing teardown script.")
-        self._call(["pwsh", f"{self.target}\\{self.module}_teardown.ps1{self.drive_arg}"])
+        ipc = f" -MSBuildBatch {self.ipc_batch}" if self.ipc_batch != 'off' else ""
+        self._call(["pwsh", f"{self.target}\\{self.module}_teardown.ps1{self.drive_arg}{ipc}"])
 
 
     def kill(self):

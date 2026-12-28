@@ -7,6 +7,8 @@ param(
     [switch]$binlog,
     [ValidateSet('off', 'timing', 'diagnostic', 'profile')][string]$Factorial = 'off',
     [switch]$WprCpu,
+    [string]$PrivateHost = "",
+    [int]$IpcLoop = 0,
     [ValidateRange(0, 2147483647)][int]$DiagnosticLoop = 0,
     [string]$WorkloadDrive = ""
 )
@@ -64,6 +66,11 @@ $scriptDrive = Split-Path -Qualifier $PSScriptRoot
 # is visible to this session. The HOBL RPC service started before prep ran, so the inherited
 # PATH is stale and does not include C:\Program Files\dotnet without this refresh.
 $env:Path = [System.Environment]::GetEnvironmentVariable("Path", "Machine") + ";" + [System.Environment]::GetEnvironmentVariable("Path", "User")
+$nodeArgs = @()
+if ($PrivateHost) {
+    $env:Path = "$(Split-Path $PrivateHost);$env:Path"
+    $nodeArgs = @('-mt:false')
+}
 
 # Fallback: ensure the default dotnet install directory is on PATH even if the env var
 # was not updated (e.g. dotnet installed by a non-winget installer that did not update PATH).
@@ -147,6 +154,9 @@ if (-not (Test-Path ".\Aspire.slnx")) {
 # This must be set in every process because HOBL launches run in a separate shell
 # that doesn't inherit env vars set during prep.
 $dotnetCmd = Get-Command dotnet.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+if ($PrivateHost -and ($dotnetCmd.Source -ne $PrivateHost -or $PrivateHost -ne $env:DOTNET_HOST_PATH)) {
+    throw ' ERROR - Private IPC host was not selected.'
+}
 if (-not $dotnetCmd) {
     " ERROR - dotnet not found on PATH. Prep may not have completed, or PATH was not refreshed." | log
     " ERROR - PATH: $env:Path" | log
@@ -179,7 +189,7 @@ $env:PLAYWRIGHT_DOWNLOAD_CONNECTION_TIMEOUT = "300000"
 # Clean phase (not timed)
 # ============================================================================
 "-- net_aspire clean started" | log
-dotnet clean Aspire.slnx > "$logDir\net_aspire_clean.log" 2>&1
+dotnet clean Aspire.slnx @nodeArgs > "$logDir\net_aspire_clean.log" 2>&1
 check($lastexitcode)
 "-- net_aspire clean completed" | log
 
@@ -187,14 +197,14 @@ check($lastexitcode)
 # Restore phase (not timed)
 # ============================================================================
 "-- net_aspire restore started" | log
-dotnet restore Aspire.slnx > "$logDir\net_aspire_restore.log" 2>&1
+dotnet restore Aspire.slnx @nodeArgs > "$logDir\net_aspire_restore.log" 2>&1
 check($lastexitcode)
 "-- net_aspire restore completed" | log
 
 # ============================================================================
 # Build phase (timed)
 # ============================================================================
-$buildArgs = @("build", "Aspire.slnx", "--no-restore")
+$buildArgs = @("build", "Aspire.slnx", "--no-restore") + $nodeArgs
 if ($Factorial -eq 'diagnostic') {
     $buildArgs += '-p:ReportAnalyzer=true', '-v:d', '--tl:off'
     $traceFile = Join-Path $logDir 'net_aspire_factorial_diagnostic.trace'
@@ -215,6 +225,13 @@ if ($binlog) {
 
 "-- Build command: dotnet $($buildArgs -join ' ')" | log
 $account = $trace = $null
+if ($IpcLoop) {
+    if (!$PrivateHost -or !$env:HOBL_MSBUILD_IPC -or $DiagnosticLoop -or $binlog) {
+        throw ' ERROR - Invalid IPC measurement scope.'
+    }
+    $marker = Join-Path $env:HOBL_MSBUILD_IPC 'measure'
+    New-Item -ItemType File -Path $marker -Value "$IpcLoop" -ErrorAction Stop | Out-Null
+}
 try {
     if ($DiagnosticLoop) {
         . "$PSScriptRoot\net_aspire_diagnostics.ps1"
@@ -230,6 +247,7 @@ try {
     }
     $buildExit = $LASTEXITCODE
 } finally {
+    if ($IpcLoop) { Remove-Item -LiteralPath $marker -ErrorAction Stop }
     try {
         if ($account) {
             $end = [DateTimeOffset]::UtcNow

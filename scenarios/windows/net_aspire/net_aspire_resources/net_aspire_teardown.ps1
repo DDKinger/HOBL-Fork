@@ -3,6 +3,7 @@
 
 param(
     [string]$logFile = "",
+    [ValidateSet('off', '0', '65536')][string]$MSBuildBatch = 'off',
     [string]$WorkloadDrive = ""
 )
 
@@ -53,14 +54,25 @@ Set-Content -Path $logFile -encoding utf8 "-- net_aspire teardown started ($logS
 
 if ($WorkloadDrive) {
     . "$PSScriptRoot\net_aspire_workload.ps1"
-    try {
+    $nodeArgs = @()
+    if ($MSBuildBatch -ne 'off') {
         $layout = Initialize-AspireWorkload $WorkloadDrive -Teardown
+        . "$PSScriptRoot\net_aspire_ipc.ps1"
+        $systemHost = (Get-Command dotnet.exe -CommandType Application | Select-Object -First 1).Source
+        $privateHost = Use-AspireIpcSdk $layout $systemHost $MSBuildBatch
+        if ((Get-Command dotnet.exe -CommandType Application | Select-Object -First 1).Source -ne $privateHost) {
+            throw ' ERROR - Private IPC teardown host was not selected.'
+        }
+        $nodeArgs = @('-mt:false')
+    }
+    try {
+        if ($MSBuildBatch -eq 'off') { $layout = Initialize-AspireWorkload $WorkloadDrive -Teardown }
         Set-Location -LiteralPath $layout.Source -ErrorAction Stop
         $env:DOTNET_INSTALL_DIR = Split-Path (Get-Command dotnet.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
         "-- Cleaning $($layout.Source)" | log
         for ($attempt = 1; $attempt -le 2; $attempt++) {
             $cleanLog = "$logFile.clean$attempt"
-            dotnet clean Aspire.slnx > $cleanLog 2>&1
+            dotnet clean Aspire.slnx @nodeArgs > $cleanLog 2>&1
             $code = $LASTEXITCODE
             if (!$code) {
                 "-- Teardown clean succeeded on attempt $attempt" | log

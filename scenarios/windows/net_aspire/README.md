@@ -132,6 +132,39 @@ CLR threading/contended locks, rundown and phase markers. Check lost events and 
 coverage before interpreting stacks. Exclude the WPR loop from cross-platform CPU means.
 Keep binlogs and process command lines internal.
 
+### Private MSBuild packet batching experiment (N1X only)
+
+Use the existing prepared OS-volume layout, B compiler payload, `illink_analyzers=new`,
+one compiler, stock protection and thread pool, `global:trace=0`, no tracing tools,
+no Roslyn log and no binlog. `msbuild_batch=off` keeps the original scenario.
+Both explicit budgets (`0` and `65536`) use **the same** private SDK and `-mt:false`
+for clean, restore and build. The latter selects worker processes, not task hosts.
+Do not use the stock SDK as the zero-budget arm.
+
+The first row stages a physical SDK copy in `ipc-dotnet-07751a59` under the workload
+root and checks both DLLs before reuse. The system SDK is not patched. A distinct
+handshake salt and private dotnet path isolate node reuse. The experimental
+`ipc\Microsoft.Build.dll` is Release net11.0 IL, built with SDK 11.0.101 from
+`dotnet/msbuild` v18.12.2 (`9912e17e`), local source commit `977f04275fdbb453281116177b49b21e92b3105f`.
+It adapts `b6ae1552` to read the budget once per connection without replacing
+`Microsoft.Build.Framework.dll`. The output SHA-256 and MVID are pinned in
+`net_aspire_ipc.ps1`. This is a lab build, not a servicing binary.
+
+| Phase | Additional parameters | Rows |
+|---|---|---|
+| Count only | `factorial=profile ipc_counts=1 loops=3` | 0, 65536 |
+| Time only | `factorial=timing loops=6` | 0, 65536, 65536, 0 |
+| CPU only | `factorial=profile cpu_account=1 loops=3` | 0, 65536, 65536, 0 |
+
+Prefix each parameter with `net_aspire:`. Discard loop 1 per row. Check identities,
+diagnostics and output parity before timing. `ipc\summary.ndjson` records the budget
+and verified worker IDs; `.worker` receipts contain the actual budget and module MVID.
+Only count rows create a build-scoped marker and `.counts` per worker connection:
+log frames, control frames, framed bytes, successful writes, written bytes, log writes,
+shutdown frames. The counts exclude handshakes, the reverse direction, clean and restore.
+Compare frames/write and bytes/write, not just writes. Changes in the emitted event mix
+or serialized sizes are not themselves savings. Do not time the counter or CPU runs.
+
 ### Power comparison
 
 For the AC-only power comparison, add the `ppm_core_parking_epp_sched` tool on top of Best
