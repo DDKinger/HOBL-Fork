@@ -18,10 +18,68 @@ import subprocess
 import sys
 import time
 import tomllib
+import urllib.request
 import uuid
 
 
 WORKLOADS = ("rust_analyzer_build",)
+RUSTUP_DIST_ROOT = "https://static.rust-lang.org/rustup/dist"
+
+
+def download_file(url, destination):
+    curl = shutil.which("curl")
+    if curl:
+        subprocess.run(
+            [curl, "-fsSL", "--retry", "3", "--connect-timeout", "30", "--max-time", "300",
+             "-o", str(destination), url],
+            check=True,
+        )
+        return
+    with urllib.request.urlopen(url, timeout=120) as response, Path(destination).open("wb") as handle:
+        shutil.copyfileobj(response, handle)
+
+
+def ensure_rustup(root, env):
+    rustup_name = "rustup.exe" if os.name == "nt" else "rustup"
+    local_rustup = root / "cargo-home" / "bin" / rustup_name
+    if local_rustup.is_file():
+        return str(local_rustup)
+    found = shutil.which("rustup")
+    if found:
+        return found
+    candidate = Path.home() / ".cargo" / "bin" / rustup_name
+    if candidate.is_file():
+        return str(candidate)
+    triple = host_triple()
+    init_name = "rustup-init.exe" if os.name == "nt" else "rustup-init"
+    url = f"{RUSTUP_DIST_ROOT}/{triple}/{init_name}"
+    sha_url = f"{url}.sha256"
+    init_path = root / f".{init_name}.{os.getpid()}"
+    sha_path = root / f".{init_name}.{os.getpid()}.sha256"
+    print(f"Bootstrapping private rustup from {url}", flush=True)
+    try:
+        download_file(sha_url, sha_path)
+        expected = sha_path.read_text(encoding="ascii").strip().split()[0].lower()
+        if not re.fullmatch(r"[0-9a-f]{64}", expected):
+            raise RuntimeError(f"Unexpected rustup-init sha256 payload from {sha_url}")
+        download_file(url, init_path)
+        actual = digest(init_path).lower()
+        if actual != expected:
+            raise RuntimeError(f"rustup-init sha256 mismatch: expected {expected}, got {actual}")
+        if os.name != "nt":
+            os.chmod(init_path, 0o755)
+        init_env = {k: v for k, v in env.items() if k != "RUSTUP_TOOLCHAIN"}
+        subprocess.run(
+            [str(init_path), "-y", "--no-modify-path", "--default-toolchain", "none"],
+            env=init_env,
+            check=True,
+        )
+    finally:
+        init_path.unlink(missing_ok=True)
+        sha_path.unlink(missing_ok=True)
+    if not local_rustup.is_file():
+        raise RuntimeError(f"rustup-init completed without creating {local_rustup}")
+    return str(local_rustup)
 
 
 def digest(path):
@@ -266,12 +324,7 @@ def prepare(args):
     assert_owned(root, config["name"])
     with locked(root):
         env = build_environment(root, toolchain, native_environment())
-        rustup = shutil.which("rustup")
-        if not rustup:
-            candidate = Path.home() / ".cargo" / "bin" / ("rustup.exe" if os.name == "nt" else "rustup")
-            if not candidate.is_file():
-                raise RuntimeError("rustup is missing; install rustup before preparing this workload.")
-            rustup = str(candidate)
+        rustup = ensure_rustup(root, env)
         subprocess.run([rustup, "toolchain", "install", toolchain, "--profile", "minimal"], env=env, check=True)
         cargo = capture([rustup, "which", "--toolchain", toolchain, "cargo"], env=env)
         rustc = capture([rustup, "which", "--toolchain", toolchain, "rustc"], env=env)

@@ -6,6 +6,7 @@
 import logging
 import ntpath
 from pathlib import Path
+import re
 
 import core.app_scenario
 from core.parameters import Params
@@ -21,20 +22,24 @@ class RustAnalyzerBuild(core.app_scenario.Scenario):
     Params.setDefault(module, "jobs", "0")
     Params.setDefault(module, "toolchain", "1.100.0")
     Params.setDefault(module, "timing_mode", "wall")
+    Params.setDefault(module, "workload_drive", "")
+    Params.setDefault(module, "defender_exclusion", "0")
 
     def command(self, phase, sample=1):
         if self.platform.lower() != "windows":
             raise ValueError(f"Unsupported Rust workload platform: {self.platform}")
         resources = ntpath.join(self.dut_exec_path, self.resources)
-        work = ntpath.join(self.dut_exec_path, self.module + "-work")
+        drive = getattr(self, "workload_drive", "")
+        work = f"{drive}\\hobl_workloads\\{self.module}-work" if drive else ntpath.join(self.dut_exec_path, self.module + "-work")
         values = [phase, self.workload, self.module, work, self.dut_data_path, self.toolchain]
         if any('"' in value or "\n" in value or "\r" in value for value in values):
             raise ValueError("Invalid quote or newline in workload arguments.")
         timing = f' -TimingMode {self.timing_mode} -Loops {self.loops}' if phase == "run" else ""
+        de_flag = " -DefenderExclusion" if phase == "run" and getattr(self, "defender_exclusion", "0") == "1" else ""
         return ["pwsh", f'-NoProfile -NonInteractive -File "{resources}\\invoke.ps1" '
                 f'-Phase {phase} -Workload {self.workload} -Scenario {self.module} '
                 f'-WorkRoot "{work}" -DataDir "{self.dut_data_path}" '
-                f'-Toolchain "{self.toolchain}" -Jobs {self.jobs} -Sample {sample}{timing}']
+                f'-Toolchain "{self.toolchain}" -Jobs {self.jobs} -Sample {sample}{timing}{de_flag}']
 
     def setUp(self):
         self.platform = Params.get("global", "platform")
@@ -44,6 +49,12 @@ class RustAnalyzerBuild(core.app_scenario.Scenario):
             raise ValueError("timing_mode must be wall or diagnostic")
         self.jobs = int(Params.get(self.module, "jobs"))
         self.toolchain = Params.get(self.module, "toolchain")
+        self.workload_drive = Params.get(self.module, "workload_drive").strip()
+        if self.workload_drive and not re.fullmatch(r"[A-Za-z]:", self.workload_drive):
+            raise ValueError("workload_drive must be a local drive letter such as C: or D:")
+        self.defender_exclusion = Params.get(self.module, "defender_exclusion").strip()
+        if self.defender_exclusion not in ("0", "1"):
+            raise ValueError("defender_exclusion must be 0 or 1")
         if self.loops < 1 or not 0 <= self.jobs <= 4096:
             raise ValueError("loops must be positive; jobs must be between 0 and 4096.")
         self._measurement_attempted = False
@@ -108,6 +119,7 @@ class RustAnalyzerBuild(core.app_scenario.Scenario):
             self.platform = Params.get("global", "platform")
             self.jobs = int(Params.get(self.module, "jobs"))
             self.toolchain = Params.get(self.module, "toolchain")
+            self.workload_drive = Params.get(self.module, "workload_drive").strip()
             self._call(self.command("kill"), timeout=60)
         except Exception:
             logging.exception("Failed to request cancellation of this Rust workload.")

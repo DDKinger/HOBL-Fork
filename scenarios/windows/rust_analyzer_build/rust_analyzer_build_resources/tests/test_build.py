@@ -230,6 +230,48 @@ class BuildTests(unittest.TestCase):
                     with self.assertRaises(RuntimeError):
                         build.cargo_artifacts(path)
 
+    def test_ensure_rustup_bootstraps_and_verifies_sha256(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "work"
+            root.mkdir()
+            env = build.build_environment(root, "1.100.0", {"PATH": ""})
+            rustup_name = "rustup.exe" if os.name == "nt" else "rustup"
+            payload = b"fake-rustup-init-binary"
+            good_sha = build.hashlib.sha256(payload).hexdigest()
+
+            def fake_download_bad(url, dest):
+                Path(dest).write_bytes(f"{'0' * 64} *./rustup-init\n".encode() if url.endswith(".sha256") else payload)
+
+            with unittest.mock.patch.object(build.shutil, "which", return_value=None), \
+                 unittest.mock.patch.object(build.Path, "home", return_value=Path(directory) / "nohome"), \
+                 unittest.mock.patch.object(build, "download_file", side_effect=fake_download_bad):
+                with self.assertRaisesRegex(RuntimeError, "sha256 mismatch"):
+                    build.ensure_rustup(root, env)
+
+            def fake_download_good(url, dest):
+                Path(dest).write_bytes(f"{good_sha} *./rustup-init\n".encode() if url.endswith(".sha256") else payload)
+
+            def fake_run(cmd, env=None, check=False):
+                self.assertIn("--no-modify-path", cmd)
+                self.assertIn("--default-toolchain", cmd)
+                self.assertNotIn("RUSTUP_TOOLCHAIN", env)
+                self.assertEqual(env["CARGO_HOME"], str(root / "cargo-home"))
+                self.assertEqual(env["RUSTUP_HOME"], str(root / "rustup-home"))
+                out = root / "cargo-home" / "bin" / rustup_name
+                out.parent.mkdir(parents=True, exist_ok=True)
+                out.write_bytes(b"ok")
+
+            with unittest.mock.patch.object(build.shutil, "which", return_value=None), \
+                 unittest.mock.patch.object(build.Path, "home", return_value=Path(directory) / "nohome"), \
+                 unittest.mock.patch.object(build, "download_file", side_effect=fake_download_good), \
+                 unittest.mock.patch.object(build.subprocess, "run", side_effect=fake_run) as run_mock:
+                resolved = build.ensure_rustup(root, env)
+                self.assertEqual(resolved, str(root / "cargo-home" / "bin" / rustup_name))
+                self.assertEqual(run_mock.call_count, 1)
+                # Second call reuses the isolated local rustup without downloading.
+                self.assertEqual(build.ensure_rustup(root, env), resolved)
+                self.assertEqual(run_mock.call_count, 1)
+
 
 if __name__ == "__main__":
     unittest.main()
