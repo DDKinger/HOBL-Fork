@@ -21,6 +21,8 @@ def defaults(module, rid):
         Params.setDefault(module, "workload_drive", "", desc="Drive letter including colon; default: script drive.")
         Params.setDefault(module, "filesystem", "auto", desc="Require a specific volume format.",
                           valOptions=["auto", "NTFS", "ReFS"])
+        Params.setDefault(module, "defender_exclusion", "0", desc="Reversible Defender path exclusion during run.",
+                          valOptions=["0", "1"])
 
 
 class MatchedBuild(Scenario):
@@ -33,12 +35,20 @@ class MatchedBuild(Scenario):
             raise ValueError("OrchardCore scenario does not match the DUT platform")
         path = ntpath if windows else posixpath
         drive = ""
+        self.defender_exclusion = "0"
         if windows:
             drive = Params.get(self.module, "workload_drive") or ntpath.splitdrive(self.dut_exec_path)[0]
+            self.defender_exclusion = Params.get(self.module, "defender_exclusion")
+            if self.defender_exclusion not in ("0", "1"):
+                raise ValueError("defender_exclusion must be 0 or 1")
         options = worker.Options(self.rid, Params.get(self.module, "revision"), drive,
                                  Params.get(self.module, "roslyn"), Params.get(self.module, "feed"),
                                  Params.get(self.module, "loops"), Params.get(self.module, "binlog"),
                                  Params.get(self.module, "filesystem") if windows else "auto")
+        self.exclusion_root = (
+            f"{options.drive}\\hobl_oc\\{worker.VERSION}_{options.revision}_{options.roslyn[0]}{options.feed[0]}"
+            if windows else ""
+        )
         folder = Path(__file__).parent
         for name in (["orchardcore_worker.py", "orchardcore_launch.ps1"] if windows else ["orchardcore_worker.py"]):
             self._upload(str(folder / name), self.dut_exec_path, check_modified=False)
@@ -68,7 +78,10 @@ class MatchedBuild(Scenario):
 
     def _invoke(self, phase):
         program, launcher = self.launcher
-        self._call([program, f"{launcher} {phase} {self.arguments}"], timeout=14400)
+        extra = ""
+        if self.rid == "win-arm64" and phase == "run" and getattr(self, "defender_exclusion", "0") == "1":
+            extra = f' -DefenderExclusion -ExclusionRoot "{self.exclusion_root}"'
+        self._call([program, f"{launcher}{extra} {phase} {self.arguments}"], timeout=14400)
 
     def runTest(self):
         if not self.prep_run_only:
