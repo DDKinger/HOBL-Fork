@@ -177,6 +177,13 @@ def build_environment(root, toolchain, native):
     return env
 
 
+def linker_directory(rustc, requested_linker):
+    directory = Path(rustc).parent.parent / "lib" / "rustlib" / host_triple() / "bin"
+    if requested_linker == "rust-lld" and not (directory / "rust-lld.exe").is_file():
+        raise RuntimeError(f"Requested rust-lld.exe missing from the prepared toolchain: {directory}")
+    return directory
+
+
 def assert_source(source, revision, env):
     if capture(["git", "rev-parse", "HEAD"], cwd=source, env=env) != revision:
         raise RuntimeError("Source revision differs from the pinned workload.")
@@ -334,6 +341,7 @@ def prepare(args):
         version = capture([rustc, "-vV"], env=env)
         if f"host: {host_triple()}" not in version:
             raise RuntimeError(f"Rust compiler is not native to this runner:\n{version}")
+        linker_directory(rustc, args.linker)
         source = root / "source"
         repository = args.repository or config["repository"]
         if not source.exists():
@@ -347,6 +355,9 @@ def prepare(args):
         subprocess.run([cargo, "fetch", "--locked", "--target", host_triple()], cwd=source, env=env, check=True)
         target_config = tomllib.loads((source / ".cargo" / "config.toml").read_text())
         configured_linker = target_config.get("target", {}).get(host_triple(), {}).get("linker")
+        default_linker = configured_linker or (
+            "link.exe" if host_triple().endswith("-pc-windows-msvc") else "toolchain default"
+        )
         receipt = {
             "workload": config["name"], "revision": config["revision"],
             "repository": capture(["git", "remote", "get-url", "origin"], cwd=source),
@@ -358,7 +369,8 @@ def prepare(args):
             "lock_sha256": digest(source / "Cargo.lock"),
             "recipe_sha256": digest(Path(__file__).with_name(f"{args.workload}.json")),
             "configured_linker": configured_linker,
-            "linker_policy": configured_linker or ("link.exe" if os.name == "nt" else "toolchain default"),
+            "requested_linker": args.linker,
+            "linker_policy": default_linker if args.linker == "default" else args.linker,
             "inventory": inventory(),
         }
         write_json(root / "prepared.json", receipt)
@@ -383,6 +395,8 @@ def run(args):
 
 
 def run_sample(args, config, toolchain, root, prefix, result):
+    requested_linker = getattr(args, "linker", "default")
+    result["requested_linker"] = requested_linker
     assert_owned(root, config["name"])
     with locked(root):
         (root / "cancel").unlink(missing_ok=True)
@@ -390,6 +404,8 @@ def run_sample(args, config, toolchain, root, prefix, result):
         if (receipt["workload"], receipt["toolchain"], receipt["host_triple"]) != (
                 config["name"], toolchain, host_triple()):
             raise RuntimeError("Prep receipt does not match the requested workload/toolchain/platform.")
+        if receipt.get("requested_linker", "default") != requested_linker:
+            raise RuntimeError("Prep receipt does not match the requested linker. Re-run prep.")
         if receipt["recipe_sha256"] != digest(Path(__file__).with_name(f"{args.workload}.json")):
             raise RuntimeError("Workload recipe changed. Re-run prep.")
         env = build_environment(root, toolchain, native_environment())
@@ -397,7 +413,7 @@ def run_sample(args, config, toolchain, root, prefix, result):
             if not Path(path).is_file() or digest(path) != receipt["tool_hashes"][name]:
                 raise RuntimeError(f"Prepared {name} changed or disappeared. Re-run prep.")
         env["RUSTC"], env["RUSTDOC"] = receipt["tools"]["rustc"], receipt["tools"]["rustdoc"]
-        linker_dir = Path(receipt["tools"]["rustc"]).parent.parent / "lib" / "rustlib" / host_triple() / "bin"
+        linker_dir = linker_directory(receipt["tools"]["rustc"], requested_linker)
         path_key = "PATH"
         env[path_key] = str(linker_dir) + os.pathsep + str(Path(receipt["tools"]["rustc"]).parent) + os.pathsep + env[path_key]
         source = root / "source"
@@ -409,6 +425,9 @@ def run_sample(args, config, toolchain, root, prefix, result):
         command = [receipt["tools"]["cargo"], "build", "--frozen", "--release",
                    "-p", config["package"], "--bin", config["binary"],
                    "--jobs", str(jobs)]
+        if requested_linker == "rust-lld":
+            # The native host and target share this config, including build scripts and proc macros.
+            command.extend(["--config", f'target.{host_triple()}.linker="rust-lld"'])
         diagnostic = args.timing_mode == "diagnostic"
         if diagnostic:
             command.extend(["--timings", "--message-format=json"])
@@ -469,6 +488,7 @@ def main():
     parser.add_argument("--work-root", required=True)
     parser.add_argument("--data-dir", required=True)
     parser.add_argument("--toolchain")
+    parser.add_argument("--linker", choices=("default", "rust-lld"), default="default")
     parser.add_argument("--repository")
     parser.add_argument("--jobs", type=int, default=0)
     parser.add_argument("--timeout", type=int, default=2400)

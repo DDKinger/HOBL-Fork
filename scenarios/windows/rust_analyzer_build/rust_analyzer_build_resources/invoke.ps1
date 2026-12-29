@@ -14,7 +14,8 @@ param(
     [int]$Sample = 1,
     [ValidateSet('wall', 'diagnostic')][string]$TimingMode = 'wall',
     [int]$Loops = 1,
-    [switch]$DefenderExclusion
+    [switch]$DefenderExclusion,
+    [ValidateSet('default', 'rust-lld')][string]$Linker = 'default'
 )
 $ErrorActionPreference = 'Stop'
 
@@ -114,7 +115,7 @@ try {
     $arguments = @(
         "$PSScriptRoot\build.py", $Phase, '--workload', $Workload, '--scenario', $Scenario,
         '--work-root', $WorkRoot, '--data-dir', $DataDir, '--toolchain', $Toolchain,
-        '--jobs', "$Jobs", '--sample', "$Sample"
+        '--jobs', "$Jobs", '--sample', "$Sample", '--linker', $Linker
         '--timing-mode', $TimingMode, '--loops', "$Loops"
     )
     if ($Repository) { $arguments += @('--repository', $Repository) }

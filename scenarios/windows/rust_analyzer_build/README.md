@@ -27,10 +27,23 @@ explicitly. Prep uses HOBL pyenv, installs the pinned Python version only if
 missing, and creates a private dependency-free venv without changing shared
 Python packages.
 
-Defaults: `loops=1`, `jobs=0` (all logical CPUs), `toolchain=1.100.0`.
-The JSON recipe pins source and compiler versions. Upstream default features,
-release profiles and linker configuration are preserved. No distribution PGO,
-custom profile overrides, plugin builds or release packaging are added.
+Defaults: `loops=1`, `jobs=0` (all logical CPUs), `toolchain=1.100.0`, `linker=default`.
+The JSON recipe pins source and compiler versions. Upstream default features
+and release profiles are preserved. No distribution PGO, custom profile
+overrides, plugin builds or release packaging are added.
+
+| HOBL parameter | Windows behavior |
+| --- | --- |
+| `rust_analyzer_build:linker=default` | Preserve project settings. The pinned revision uses `link.exe` on Arm64 and `rust-lld` on x64. |
+| `rust_analyzer_build:linker=rust-lld` | Require the prepared toolchain's `rust-lld.exe` and append `--config target.<host-triple>.linker="rust-lld"` to Cargo in both timing modes. |
+
+The override applies to native build scripts, proc macros and the server binary.
+For an Arm64 comparison, run `default`, `rust-lld`, `rust-lld`, `default` in
+one boot with other parameters unchanged. Both choices use `rust-lld` on x64.
+Standalone callers must pass the same `-Linker` (`--linker` in `build.py`) to
+prep and run. Older prep receipts remain valid for `default`. `prepared.json`
+and each build sample record `requested_linker` and the effective `linker_policy`;
+`configured_linker` in the receipt is the upstream setting before any override.
 
 Select `rust_analyzer_build` with the same HOBL profile and instrumentation used for other
 developer scenarios. Windows/macOS x64 and Arm64 are supported by their

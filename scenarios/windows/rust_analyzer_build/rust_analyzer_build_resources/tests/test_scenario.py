@@ -97,6 +97,7 @@ class ScenarioTests(unittest.TestCase):
         uploads = [event[1] for event in test.events if isinstance(event, tuple) and event[0] == "upload"]
         self.assertEqual(uploads, ["build.py", LAUNCHER, WORKLOAD + ".json"])
         command = test.command("run")
+        self.assertIn("-Linker default", command[1])
         self.assertIn(NAME + "-work", command[1])
         self.assertIn(NAME + "_resources", command[1])
         self.assertTrue(all(event[2].endswith(NAME + "_resources")
@@ -104,6 +105,7 @@ class ScenarioTests(unittest.TestCase):
 
     def test_prep_only_does_not_build_and_diagnostic_reaches_runner(self):
         Parameters.values[NAME, "timing_mode"] = "diagnostic"
+        Parameters.values[NAME, "linker"] = "rust-lld"
         Parameters.values[NAME, "loops"] = "2"
         test = self.instance()
         test.setUp()
@@ -115,7 +117,18 @@ class ScenarioTests(unittest.TestCase):
         test.runTest()
         self.assertEqual(test.events[count:], [test.command("run", 1), test.command("run", 2)])
         self.assertIn("diagnostic", test.events[-1][1])
+        commands = [event[1] for event in test.events if isinstance(event, list)]
+        self.assertEqual(len(commands), 3)
+        for command in commands:
+            self.assertIn("-Linker rust-lld", command)
         test.tearDown()
+
+    def test_invalid_linker_rejected_before_remote_setup(self):
+        Parameters.values[NAME, "linker"] = "link.exe"
+        test = self.instance()
+        with self.assertRaisesRegex(ValueError, "linker must be default or rust-lld"):
+            test.setUp()
+        self.assertEqual(test.events, [])
 
     def test_prep_failure_does_not_start_measurement(self):
         test = self.instance()

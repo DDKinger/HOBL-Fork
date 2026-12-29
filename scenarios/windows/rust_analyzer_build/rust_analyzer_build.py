@@ -21,6 +21,7 @@ class RustAnalyzerBuild(core.app_scenario.Scenario):
     Params.setDefault(module, "loops", "1")
     Params.setDefault(module, "jobs", "0")
     Params.setDefault(module, "toolchain", "1.100.0")
+    Params.setDefault(module, "linker", "default")
     Params.setDefault(module, "timing_mode", "wall")
     Params.setDefault(module, "workload_drive", "")
     Params.setDefault(module, "defender_exclusion", "0")
@@ -34,12 +35,13 @@ class RustAnalyzerBuild(core.app_scenario.Scenario):
         values = [phase, self.workload, self.module, work, self.dut_data_path, self.toolchain]
         if any('"' in value or "\n" in value or "\r" in value for value in values):
             raise ValueError("Invalid quote or newline in workload arguments.")
+        linker = f" -Linker {self.linker}" if phase in ("prep", "run") else ""
         timing = f' -TimingMode {self.timing_mode} -Loops {self.loops}' if phase == "run" else ""
         de_flag = " -DefenderExclusion" if phase == "run" and getattr(self, "defender_exclusion", "0") == "1" else ""
         return ["pwsh", f'-NoProfile -NonInteractive -File "{resources}\\invoke.ps1" '
                 f'-Phase {phase} -Workload {self.workload} -Scenario {self.module} '
                 f'-WorkRoot "{work}" -DataDir "{self.dut_data_path}" '
-                f'-Toolchain "{self.toolchain}" -Jobs {self.jobs} -Sample {sample}{timing}{de_flag}']
+                f'-Toolchain "{self.toolchain}" -Jobs {self.jobs} -Sample {sample}{linker}{timing}{de_flag}']
 
     def setUp(self):
         self.platform = Params.get("global", "platform")
@@ -49,6 +51,9 @@ class RustAnalyzerBuild(core.app_scenario.Scenario):
             raise ValueError("timing_mode must be wall or diagnostic")
         self.jobs = int(Params.get(self.module, "jobs"))
         self.toolchain = Params.get(self.module, "toolchain")
+        self.linker = Params.get(self.module, "linker")
+        if self.linker not in ("default", "rust-lld"):
+            raise ValueError("linker must be default or rust-lld")
         self.workload_drive = Params.get(self.module, "workload_drive").strip()
         if self.workload_drive and not re.fullmatch(r"[A-Za-z]:", self.workload_drive):
             raise ValueError("workload_drive must be a local drive letter such as C: or D:")

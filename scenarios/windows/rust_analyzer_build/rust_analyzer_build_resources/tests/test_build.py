@@ -17,6 +17,20 @@ build = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(build)
 
 
+def simulate_cargo(command, source, env, work, prefix, timeout, elapsed=1):
+    binary = command[command.index("--bin") + 1]
+    exe = work / "target" / "release" / (binary + (".exe" if os.name == "nt" else ""))
+    exe.parent.mkdir(parents=True)
+    exe.touch()
+    if "--message-format=json" in command:
+        report = work / "target" / "cargo-timings" / "cargo-timing.html"
+        report.parent.mkdir()
+        report.write_text("test")
+        prefix.with_suffix(".stdout.jsonl").write_text(
+            '{"reason":"compiler-artifact","fresh":false}\n{"reason":"build-finished","success":true}')
+    return dict(exit_code=0, scenario_runtime=elapsed, build_time=elapsed)
+
+
 class BuildTests(unittest.TestCase):
     def test_foreign_workload_is_rejected_before_prep(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -51,6 +65,16 @@ class BuildTests(unittest.TestCase):
             self.assertIn("toolchain must be an exact stable release", result.stdout + result.stderr)
             self.assertTrue((resources / ".venvs" / ROOT.parent.name / "Scripts" / "python.exe").is_file())
             self.assertFalse((root / "work").exists())
+
+            (resources / "build.py").write_text("import sys\nprint(sys.argv[sys.argv.index('--linker') + 1])\n")
+            result = subprocess.run(
+                ["pwsh", "-NoProfile", "-NonInteractive", "-File", str(resources / "invoke.ps1"),
+                 "-Phase", "run", "-Workload", workload, "-Scenario", ROOT.parent.name,
+                 "-Linker", "rust-lld", "-WorkRoot", str(root / "work"), "-DataDir", str(root / "data")],
+                capture_output=True, text=True, timeout=60,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("rust-lld", result.stdout)
 
     def test_linux_prep_rejected_before_creating_resources(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -153,6 +177,70 @@ class BuildTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "cancelled"):
                 build.execute_build(command, root, dict(os.environ), root, root / "cancelled", 10)
 
+    def test_native_linker_selection_from_prep_through_cargo(self):
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(build, "host_triple") as host, patch.object(build, "assert_source"), \
+                patch.object(build, "native_environment", return_value={"PATH": ""}), \
+                patch.object(build, "ensure_rustup", return_value="rustup"), \
+                patch.object(build, "inventory", return_value={}), \
+                patch.object(build.subprocess, "run"), patch.object(build, "capture") as capture, \
+                patch.object(build, "execute_build", side_effect=simulate_cargo) as execute:
+            root = Path(directory)
+            name = build.WORKLOADS[0]
+            args = SimpleNamespace(workload=name, scenario=name, toolchain=None, repository=None,
+                                   work_root=root, jobs=2, sample=1, loops=1, timeout=60)
+            build.write_json(root / ".hobl-rust-workload.json", {"workload": name})
+            cargo_config = root / "source" / ".cargo" / "config.toml"
+            cargo_config.parent.mkdir(parents=True)
+            cargo_config.write_text('[target.x86_64-pc-windows-msvc]\nlinker = "rust-lld"\n')
+            (root / "source" / "Cargo.lock").touch()
+            tools = root / "toolchain" / "bin"
+            tools.mkdir(parents=True)
+            suffix = ".exe" if os.name == "nt" else ""
+            for tool in ("cargo", "rustc", "rustdoc"):
+                (tools / (tool + suffix)).touch()
+
+            def tool_info(command, **kwargs):
+                if "which" in command:
+                    return str(tools / (command[-1] + suffix))
+                return f"host: {host.return_value}" if "-vV" in command else "test"
+
+            capture.side_effect = tool_info
+            arm = "aarch64-pc-windows-msvc"
+            lld = tools.parent / "lib" / "rustlib" / arm / "bin" / "rust-lld.exe"
+            lld.parent.mkdir(parents=True)
+            lld.touch()
+            for triple, requested, configured, effective in (
+                    ("x86_64-pc-windows-msvc", "default", "rust-lld", "rust-lld"),
+                    (arm, "default", None, "link.exe"), (arm, "rust-lld", None, "rust-lld")):
+                with self.subTest(triple=triple, linker=requested):
+                    host.return_value = triple
+                    args.linker = requested
+                    args.data_dir = root / "data" / triple / requested
+                    build.prepare(args)
+                    receipt = json.loads((args.data_dir / "prepared.json").read_text())
+                    self.assertEqual(receipt["configured_linker"], configured)
+                    self.assertEqual(receipt["requested_linker"], requested)
+                    self.assertEqual(receipt["linker_policy"], effective)
+                    for mode in ("wall", "diagnostic"):
+                        args.timing_mode = mode
+                        build.run(args)
+                        sample = next(args.data_dir.glob(f"*-{mode}-*.json"))
+                        record = json.loads(sample.read_text())
+                        self.assertTrue(record["verified"])
+                        self.assertEqual(record["requested_linker"], requested)
+                        self.assertEqual(record["linker_policy"], effective)
+                        command = execute.call_args.args[0]
+                        self.assertEqual("--config" in command, requested == "rust-lld")
+                        if requested == "rust-lld":
+                            self.assertEqual(command[command.index("--config") + 1], f'target.{arm}.linker="rust-lld"')
+            lld.unlink()
+            with self.assertRaisesRegex(RuntimeError, "rust-lld.exe missing"):
+                build.run(args)
+            args.linker = "default"
+            with self.assertRaisesRegex(RuntimeError, "requested linker"):
+                build.run(args)
+
     def test_wall_samples_survive_diagnostics_and_failures(self):
         with tempfile.TemporaryDirectory() as directory, \
                 patch.object(build, "host_triple", return_value="test-host"), \
@@ -164,7 +252,7 @@ class BuildTests(unittest.TestCase):
             args = SimpleNamespace(workload=name, scenario=ROOT.parent.name, toolchain=None,
                                    work_root=root, data_dir=root / "data", jobs=2, sample=1,
                                    loops=2, timing_mode="wall", timeout=60)
-            config, toolchain, _, data = build.load_context(args)
+            _, toolchain, _, data = build.load_context(args)
             build.write_json(root / ".hobl-rust-workload.json", {"workload": name})
             (root / "source").mkdir()
             lock = root / "source" / "Cargo.lock"
@@ -179,19 +267,11 @@ class BuildTests(unittest.TestCase):
 
             def simulate(command, source, env, work, prefix, timeout):
                 diagnostic = args.timing_mode == "diagnostic"
+                self.assertNotIn("--config", command)
                 for option in ("--timings", "--message-format=json"):
                     self.assertEqual(option in command, diagnostic)
                 self.assertEqual("RUSTC_LOG" in env, diagnostic)
-                exe = work / "target" / "release" / (config["binary"] + (".exe" if os.name == "nt" else ""))
-                exe.parent.mkdir(parents=True)
-                exe.touch()
-                if diagnostic:
-                    report = work / "target" / "cargo-timings" / "cargo-timing.html"
-                    report.parent.mkdir()
-                    report.write_text("test")
-                    prefix.with_suffix(".stdout.jsonl").write_text(
-                        '{"reason":"compiler-artifact","fresh":false}\n{"reason":"build-finished","success":true}')
-                return dict(exit_code=0, scenario_runtime=args.sample, build_time=args.sample)
+                return simulate_cargo(command, source, env, work, prefix, timeout, elapsed=args.sample)
 
             execute.side_effect = simulate
             build.run(args)
@@ -213,6 +293,9 @@ class BuildTests(unittest.TestCase):
                 build.run(args)
             records = [json.loads(p.read_text()) for p in data.glob("*.json")]
             self.assertEqual(len(records), 4)
+            for record in records:
+                self.assertEqual(record["requested_linker"], "default")
+                self.assertEqual(record["linker_policy"], "test")
             self.assertEqual([r["error"] for r in records if not r["verified"]], ["test timeout"])
             self.assertEqual(csv_path.read_text(), original)
 
