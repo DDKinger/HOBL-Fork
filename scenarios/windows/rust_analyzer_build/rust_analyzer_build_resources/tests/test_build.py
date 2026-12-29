@@ -252,6 +252,7 @@ class BuildTests(unittest.TestCase):
                 Path(dest).write_bytes(f"{good_sha} *./rustup-init\n".encode() if url.endswith(".sha256") else payload)
 
             def fake_run(cmd, env=None, check=False):
+                self.assertEqual(Path(cmd[0]).name, "rustup-init.exe" if os.name == "nt" else "rustup-init")
                 self.assertIn("--no-modify-path", cmd)
                 self.assertIn("--default-toolchain", cmd)
                 self.assertNotIn("RUSTUP_TOOLCHAIN", env)

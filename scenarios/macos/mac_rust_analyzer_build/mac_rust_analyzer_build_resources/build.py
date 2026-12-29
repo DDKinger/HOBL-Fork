@@ -54,8 +54,10 @@ def ensure_rustup(root, env):
     init_name = "rustup-init.exe" if os.name == "nt" else "rustup-init"
     url = f"{RUSTUP_DIST_ROOT}/{triple}/{init_name}"
     sha_url = f"{url}.sha256"
-    init_path = root / f".{init_name}.{os.getpid()}"
-    sha_path = root / f".{init_name}.{os.getpid()}.sha256"
+    init_dir = root / f".rustup-bootstrap-{os.getpid()}"
+    init_dir.mkdir(parents=True, exist_ok=True)
+    init_path = init_dir / init_name
+    sha_path = init_dir / f"{init_name}.sha256"
     print(f"Bootstrapping private rustup from {url}", flush=True)
     try:
         download_file(sha_url, sha_path)
@@ -75,8 +77,7 @@ def ensure_rustup(root, env):
             check=True,
         )
     finally:
-        init_path.unlink(missing_ok=True)
-        sha_path.unlink(missing_ok=True)
+        shutil.rmtree(init_dir, ignore_errors=True)
     if not local_rustup.is_file():
         raise RuntimeError(f"rustup-init completed without creating {local_rustup}")
     return str(local_rustup)
