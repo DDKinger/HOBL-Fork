@@ -7,7 +7,9 @@ param(
     [ValidateSet('prepare', 'build', 'clean')][string]$AlignedAction,
     [ValidateRange(1, 64)][int]$Jobs = 8,
     [int]$Loop = 1,
-    [switch]$ProfileBuild
+    [switch]$ProfileBuild,
+    [string]$WorkloadDrive = "",
+    [switch]$DefenderExclusion
 )
 
 $scriptDrive = Split-Path -Qualifier $PSScriptRoot
@@ -191,6 +193,54 @@ $env:PATH = "$pyenvRoot\pyenv-win\bin;$pyenvRoot\pyenv-win\shims;$env:PATH"
 
 if ($AlignedAction) {
     $ErrorActionPreference = 'Stop'
+    $pendingDefender = "$scriptDrive\hobl_bin\nodejs_paths.pending"
+    function Get-NodeDefenderPaths {
+        (Get-MpPreference -ErrorAction Stop).ExclusionPath | Where-Object { $_ } | ForEach-Object { $_.TrimEnd('\') }
+    }
+    function Restore-NodeDefenderPaths {
+        if (-not (Test-Path -LiteralPath $pendingDefender)) { return }
+        $added = @(Get-Content -LiteralPath $pendingDefender | Where-Object { $_ })
+        $tempNorm = if ($env:TEMP) { [IO.Path]::GetFullPath($env:TEMP).TrimEnd('\') } else { '' }
+        foreach ($entry in $added) {
+            if ($entry -notmatch '^[A-Za-z]:\\(hobl_bin|hobl_workloads\\nodejs)\\node25-aligned-[0-9a-f]{10}$' -and (!$tempNorm -or $entry -ne $tempNorm)) {
+                throw " ERROR - Unexpected path in ${pendingDefender}: $entry"
+            }
+        }
+        $current = @(Get-NodeDefenderPaths)
+        $remove = @($added | Where-Object { $_ -in $current })
+        if ($remove.Count) { Remove-MpPreference -ExclusionPath $remove -ErrorAction Stop }
+        $remaining = @(Get-NodeDefenderPaths)
+        if ($added | Where-Object { $_ -in $remaining }) {
+            throw " ERROR - Could not remove temporary Node.js Defender exclusions. Check $pendingDefender."
+        }
+        Remove-Item -LiteralPath $pendingDefender
+        Write-Host "-- Verified removal of temporary Node.js Defender exclusions: $($added -join '; ')"
+    }
+    function Add-NodeDefenderPaths([string]$TargetRoot) {
+        $status = Get-MpComputerStatus -ErrorAction Stop
+        if (-not $status.RealTimeProtectionEnabled) { throw ' ERROR - Defender real-time protection is not active.' }
+        $paths = @([IO.Path]::GetFullPath($TargetRoot).TrimEnd('\'))
+        if ($env:TEMP) { $paths += [IO.Path]::GetFullPath($env:TEMP).TrimEnd('\') }
+        $paths = @($paths | Sort-Object -Unique)
+        foreach ($dir in $paths) {
+            if (-not (Test-Path -LiteralPath $dir -PathType Container) -or (Get-Item -LiteralPath $dir).LinkType) {
+                throw " ERROR - Missing or redirected Node.js Defender exclusion directory: $dir"
+            }
+        }
+        $existing = @(Get-NodeDefenderPaths)
+        $added = @($paths | Where-Object { $_ -notin $existing })
+        if ($added.Count) {
+            Set-Content -LiteralPath $pendingDefender -Value $added
+            Add-MpPreference -ExclusionPath $added -ErrorAction Stop
+        }
+        $effective = @(Get-NodeDefenderPaths)
+        if ($paths | Where-Object { $_ -notin $effective }) {
+            throw ' ERROR - Requested Node.js Defender path exclusions were not applied.'
+        }
+        Write-Host "-- Node.js Defender exclusions in effect: $($paths -join '; ')"
+    }
+
+    Restore-NodeDefenderPaths
     $env:PYENV_VERSION = $pythonVersion
     $pythonPath = (pyenv which python).Trim()
     if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $pythonPath -PathType Leaf)) {
@@ -198,11 +248,24 @@ if ($AlignedAction) {
     }
     $env:PYTHON = $pythonPath
     $env:PATH = "$(Split-Path $pythonPath -Parent);$env:PATH"
-    "Aligned Node.js: Python $pythonPath, VS $($vsInfo.Version), target $arch_version" | log
+    $nodeRoot = if ($WorkloadDrive) { "$WorkloadDrive\hobl_workloads\nodejs\node25-aligned-0b3a10d4c8" } else { "$scriptDrive\hobl_bin\node25-aligned-0b3a10d4c8" }
+    "Aligned Node.js: Python $pythonPath, VS $($vsInfo.Version), target $arch_version, root $nodeRoot, DE=$DefenderExclusion" | log
     $buildArgs = @($AlignedAction, '--jobs', $Jobs, '--loop', $Loop)
+    if ($WorkloadDrive) { $buildArgs += @('--root', $nodeRoot) }
     if ($ProfileBuild) { $buildArgs += '--profile' }
-    & $pythonPath "$PSScriptRoot\nodejs_build.py" @buildArgs
-    exit $LASTEXITCODE
+    $exitCode = 1
+    try {
+        if ($AlignedAction -eq 'build' -and $DefenderExclusion) {
+            Add-NodeDefenderPaths -TargetRoot $nodeRoot
+        }
+        & $pythonPath "$PSScriptRoot\nodejs_build.py" @buildArgs
+        $exitCode = $LASTEXITCODE
+    } finally {
+        if ($AlignedAction -eq 'build' -and $DefenderExclusion) {
+            Restore-NodeDefenderPaths
+        }
+    }
+    exit $exitCode
 }
 
 # Navigate to nodejs build directory

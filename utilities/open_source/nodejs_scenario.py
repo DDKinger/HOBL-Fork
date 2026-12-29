@@ -3,6 +3,7 @@
 
 """Shared host-side options and staging for the two Node.js scenarios."""
 
+import re
 from core.parameters import Params
 
 
@@ -10,6 +11,9 @@ def register(module):
     Params.setDefault(module, 'aligned', '0', desc="Build only the native Release node target.", valOptions=['0', '1'])
     Params.setDefault(module, 'jobs', '8', desc="Parallel work budget for aligned builds (1-64).")
     Params.setDefault(module, 'profile', '0', desc="Instrument the aligned build only; not a timing run.", valOptions=['0', '1'])
+    if module == 'nodejs':
+        Params.setDefault(module, 'workload_drive', '', desc="Optional local drive letter (e.g. D:) for aligned builds.")
+        Params.setDefault(module, 'defender_exclusion', '0', desc="Reversible Defender path exclusion during aligned build.", valOptions=['0', '1'])
 
 
 def stage(scenario, platform, extension):
@@ -17,15 +21,21 @@ def stage(scenario, platform, extension):
     aligned = Params.get(module, 'aligned')
     profile = Params.get(module, 'profile')
     jobs = Params.get(module, 'jobs')
-    if aligned not in ('0', '1') or profile not in ('0', '1'):
-        raise ValueError("aligned and profile must be 0 or 1")
+    drive = Params.get(module, 'workload_drive').strip() if module == 'nodejs' else ''
+    de = Params.get(module, 'defender_exclusion').strip() if module == 'nodejs' else '0'
+    if aligned not in ('0', '1') or profile not in ('0', '1') or de not in ('0', '1'):
+        raise ValueError("aligned, profile, and defender_exclusion must be 0 or 1")
+    if drive and not re.fullmatch(r"[A-Za-z]:", drive):
+        raise ValueError("workload_drive must be a drive letter such as C: or D:")
     if not jobs.isascii() or not jobs.isdecimal() or not 1 <= int(jobs) <= 64:
         raise ValueError("jobs must be an integer between 1 and 64")
-    if aligned == '0' and (profile == '1' or jobs != '8'):
-        raise ValueError("profile and jobs require aligned=1")
+    if aligned == '0' and (profile == '1' or jobs != '8' or drive or de == '1'):
+        raise ValueError("profile, jobs, workload_drive, and defender_exclusion require aligned=1")
     scenario.aligned = aligned == '1'
     scenario.jobs = int(jobs)
     scenario.profile = profile == '1'
+    scenario.workload_drive = drive.upper()
+    scenario.defender_exclusion = de == '1'
     if scenario.aligned and int(scenario.loops) < 1:
         raise ValueError("aligned builds require at least one loop")
     if scenario.aligned:
@@ -40,7 +50,8 @@ def stage(scenario, platform, extension):
     if scenario.aligned:
         scenario._upload(r"utilities\open_source\nodejs_build.py", scenario.target, check_modified=False)
 
-    suffix = scenario.prep_version + ('_aligned1' if scenario.aligned else '')
+    drive_tag = f"_drv_{scenario.workload_drive[0]}" if scenario.workload_drive else ''
+    suffix = scenario.prep_version + (f'_aligned1{drive_tag}' if scenario.aligned else '')
     if not scenario.checkPrepStatus([module + suffix]):
         return
     try:

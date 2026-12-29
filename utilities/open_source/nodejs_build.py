@@ -34,6 +34,7 @@ def prepare(root):
     if root.exists():
         check_source(root)
         return
+    root.parent.mkdir(parents=True, exist_ok=True)
     # Publish only a complete tree. The legacy tag archives and sources are not reused.
     with tempfile.TemporaryDirectory(dir=root.parent) as temp:
         archive = Path(temp) / "node.archive"
@@ -252,6 +253,7 @@ def main():
     parser.add_argument("--jobs", type=int, default=8)
     parser.add_argument("--loop", type=int, default=1)
     parser.add_argument("--profile", action="store_true")
+    parser.add_argument("--root", default="")
     args = parser.parse_args()
     if not 1 <= args.jobs <= 64 or args.loop < 1:
         parser.error("Expected jobs in 1..64 and a positive loop number")
@@ -261,7 +263,7 @@ def main():
     bin_dir = Path(__file__).resolve().parents[1]
     if bin_dir.name != "hobl_bin":
         parser.error("Run from the staged scenario resources under hobl_bin")
-    root = bin_dir / f"node25-aligned-{COMMIT[:10]}"
+    root = Path(args.root) if args.root else (bin_dir / f"node25-aligned-{COMMIT[:10]}")
     if args.action == "prepare":
         prepare(root)
     elif args.action == "clean":

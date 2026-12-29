@@ -43,10 +43,14 @@ class Nodejs(core.app_scenario.Scenario):
 
     def run_aligned(self, action, loop=1):
         args = f"-AlignedAction {action}"
+        if getattr(self, 'workload_drive', ''):
+            args += f" -WorkloadDrive {self.workload_drive}"
         if action == 'build':
             args += f" -Jobs {self.jobs} -Loop {loop}"
             if self.profile:
                 args += " -ProfileBuild"
+            if getattr(self, 'defender_exclusion', False):
+                args += " -DefenderExclusion"
         self._call(["pwsh", f"{self.target}\\{self.module}_run.ps1 {args}"], timeout=3600)
 
 
