@@ -130,8 +130,8 @@ class NetAspire(core.app_scenario.Scenario):
         if self.factorial != 'off':
             if (not drive or self.roslyn not in ('A', 'B') or shards != '1' or
                     any(Params.get(self.module, key) != '0' for key in
-                        ('defender_exclusion', 'msbuild_windows_threadpool', 'roslyn_log'))):
-                self.fail("Factorial rows require an explicit OS drive, A/B, one server, default protection and pool, no request log")
+                        ('msbuild_windows_threadpool', 'roslyn_log'))):
+                self.fail("Factorial rows require an explicit workload drive, A/B, one server, default pool, no request log")
             if self.binlog and self.factorial == 'timing':
                 self.fail("Factorial timing rows cannot collect binlogs")
         payloads = {'A': None, 'B': 'VBCSCompiler.dll', 'C': 'roslyn-main.zip'}

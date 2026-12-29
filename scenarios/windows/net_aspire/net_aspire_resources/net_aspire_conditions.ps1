@@ -21,7 +21,7 @@ function Restore-AspirePaths {
     foreach ($entry in $added) {
         if ($entry -match '^([A-Za-z]:)\\hobl_workloads\\net_aspire\\') {
             $previous = Get-AspireLayout $Matches[1]
-            $allowed += $previous.Source, $previous.Packages
+            $allowed += $previous.Source, $previous.Packages, $previous.Temp, (Join-Path $previous.Root 'ipc-dotnet-07751a59')
         }
     }
     if (!$added.Count -or ($added | Where-Object { $_ -notin $allowed })) {
@@ -50,6 +50,8 @@ function Add-AspirePaths {
         throw " ERROR - Unexpected NuGet path for this study: $path"
     }
     $paths = @($layout.Source, $path, (Split-Path $dotnet))
+    if ($layout.Temp) { $paths += $layout.Temp }
+    $paths = @($paths | Sort-Object -Unique)
     foreach ($dir in $paths) {
         if (!(Test-Path -LiteralPath $dir -PathType Container) -or (Get-Item -LiteralPath $dir).LinkType) {
             throw " ERROR - Missing or redirected workload directory: $dir"

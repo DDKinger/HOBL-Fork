@@ -172,10 +172,10 @@ try {
     }
     if ($Factorial -ne 'off') {
         . "$PSScriptRoot\net_aspire_factorial.ps1"
-        if (!$WorkloadDrive -or $WorkloadDrive -ne $env:SystemDrive -or $Variant -notin 'A', 'B' -or
-            $FourShards -or $RoslynLog -or $DefenderExclusion -or $MSBuildWindowsThreadPool -or
+        if (!$WorkloadDrive -or $Variant -notin 'A', 'B' -or
+            $FourShards -or $RoslynLog -or $MSBuildWindowsThreadPool -or
             ($Binlog -and $Factorial -eq 'timing')) {
-            throw ' ERROR - Invalid factorial settings. Use the explicit OS drive, A/B and default conditions.'
+            throw ' ERROR - Invalid factorial settings. Use an explicit workload drive, A/B and default pool.'
         }
     }
     $layout = Initialize-AspireWorkload $WorkloadDrive

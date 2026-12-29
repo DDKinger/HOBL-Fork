@@ -11,7 +11,7 @@ function Use-AspireIpcSdk($Layout, $SystemHost, $Budget, [switch]$Create) {
     $sdk = 'sdk\11.0.100'
     $root = Join-Path $Layout.Root 'ipc-dotnet-07751a59'
     $payload = "$PSScriptRoot\ipc\Microsoft.Build.dll"
-    if ($Budget -notin '0','65536' -or $Layout.Drive -ne $env:SystemDrive -or
+    if ($Budget -notin '0','65536' -or !$Layout.Drive -or
         $env:MSBUILDLOGPACKETBATCHSIZE -or $env:MSBUILDNODEHANDSHAKESALT -or
         $env:HOBL_MSBUILD_IPC -or $env:HOBL_MSBUILD_IPC_COUNTS -or
         $env:MSBUILD_EXE_PATH -or $env:MSBuildSDKsPath -or $env:MSBUILDFORCEMULTITHREADED -or
