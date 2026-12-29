@@ -168,7 +168,7 @@ $env:DOTNET_INSTALL_DIR = Split-Path $dotnetCmd.Source
 $activeSdk = dotnet --version 2>&1
 "-- Active SDK version: $activeSdk" | log
 if ($WorkloadDrive) {
-    if ($LASTEXITCODE -or $activeSdk -ne '11.0.100' -or (Split-Path -Qualifier $env:DOTNET_INSTALL_DIR) -ne $env:SystemDrive) {
+    if ($LASTEXITCODE -or $activeSdk -ne '11.0.100' -or (!$PrivateHost -and (Split-Path -Qualifier $env:DOTNET_INSTALL_DIR) -ne $env:SystemDrive)) {
         throw " ERROR - Expected system SDK 11.0.100, found $activeSdk at $env:DOTNET_INSTALL_DIR"
     }
     $locals = (dotnet nuget locals all --list) -join "`n"
