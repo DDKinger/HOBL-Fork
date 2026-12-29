@@ -107,7 +107,7 @@ class NetAspire(core.app_scenario.Scenario):
             if (self.roslyn != 'B' or analyzers != 'new' or self.binlog or int(self.loops) < 2
                     or Params.get('global', 'trace') != '0' or Params.getCalculated('trace_providers').strip()
                     or not tools.issubset({'auto_recharge', 'display', 'audio_volume', 'run_report', 'power_mode'})
-                    or Params.get(self.module, 'wpr_cpu') != '0'
+                    or (Params.get(self.module, 'wpr_cpu') == '1' and (self.factorial != 'profile' or not cpu_account))
                     or (self.factorial, counts, cpu_account) not in (
                         ('timing', '0', False), ('profile', '1', False), ('profile', '0', True))):
                 self.fail("IPC requires B/new and separate timing, packet-count or CPU-only rows, without tracing")

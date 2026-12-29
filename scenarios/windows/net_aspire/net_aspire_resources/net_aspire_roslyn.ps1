@@ -153,7 +153,7 @@ try {
     catch [Threading.AbandonedMutexException] { $acquired = $true }
     if (!$acquired) { throw ' ERROR - Another Roslyn experiment is running.' }
     if ($ipcActive) {
-        if ($Variant -ne 'B' -or !$NewILLink -or $Binlog -or $WprCpu -or $Loops -lt 2 -or
+        if ($Variant -ne 'B' -or !$NewILLink -or $Binlog -or ($WprCpu -and !$CpuAccount) -or $Loops -lt 2 -or
             $Factorial -notin 'profile','timing' -or ($IpcCounts -and $CpuAccount) -or
             (($IpcCounts -or $CpuAccount) -ne ($Factorial -eq 'profile'))) {
             throw ' ERROR - IPC requires separate B/new packet, timing or CPU-only rows.'
