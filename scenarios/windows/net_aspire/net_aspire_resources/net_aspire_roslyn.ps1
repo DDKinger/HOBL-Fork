@@ -9,6 +9,7 @@ param(
     [switch]$RoslynLog,
     [switch]$FourShards,
     [switch]$NewILLink,
+    [ValidateSet('new', 'control', 'valueset')][string]$ILLinkFlavor = 'new',
     [ValidateSet('off', 'timing', 'diagnostic', 'profile')][string]$Factorial = 'off',
     [switch]$CpuAccount,
     [switch]$WprCpu,

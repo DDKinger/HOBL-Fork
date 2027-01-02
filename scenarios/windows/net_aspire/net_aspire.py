@@ -32,7 +32,7 @@ class NetAspire(core.app_scenario.Scenario):
                       valOptions=['0', '1'])
     Params.setDefault(module, 'vbcs_shards', '1', desc="Lab only: compiler servers per task.", valOptions=['1', '4'])
     Params.setDefault(module, 'illink_analyzers', 'default', desc="Lab only: use the pinned ILLink analyzer pair.",
-                      valOptions=['default', 'new'])
+                      valOptions=['default', 'new', 'control', 'valueset'])
     Params.setDefault(module, 'factorial', 'off',
                       desc="Lab only: matched timing, analyzer diagnostics, or profiling without ReportAnalyzer.",
                       valOptions=['off', 'timing', 'diagnostic', 'profile'])
@@ -88,12 +88,12 @@ class NetAspire(core.app_scenario.Scenario):
                 self.experiment_args += f" {switch}"
         shards = Params.get(self.module, 'vbcs_shards')
         analyzers = Params.get(self.module, 'illink_analyzers')
-        if shards not in ('1', '4') or analyzers not in ('default', 'new'):
+        if shards not in ('1', '4') or analyzers not in ('default', 'new', 'control', 'valueset'):
             self.fail("Invalid compiler shard count or analyzer selection")
         if shards == '4':
             self.experiment_args += " -FourShards"
-        if analyzers == 'new':
-            self.experiment_args += " -NewILLink"
+        if analyzers in ('new', 'control', 'valueset'):
+            self.experiment_args += f" -NewILLink -ILLinkFlavor {analyzers}"
         self.factorial = Params.get(self.module, 'factorial')
         if self.factorial not in ('off', 'timing', 'diagnostic', 'profile'):
             self.fail("Invalid net_aspire:factorial mode")
@@ -104,7 +104,7 @@ class NetAspire(core.app_scenario.Scenario):
             self.fail("Invalid MSBuild IPC settings")
         if self.ipc_batch != 'off':
             tools = set((Params.get('global', 'tools') or '').replace(',', ' ').split())
-            if (self.roslyn != 'B' or analyzers != 'new' or self.binlog or int(self.loops) < 2
+            if (self.roslyn != 'B' or analyzers not in ('new', 'control', 'valueset') or self.binlog or int(self.loops) < 2
                     or Params.get('global', 'trace') != '0' or Params.getCalculated('trace_providers').strip()
                     or not tools.issubset({'auto_recharge', 'display', 'audio_volume', 'run_report', 'power_mode'})
                     or (Params.get(self.module, 'wpr_cpu') == '1' and (self.factorial != 'profile' or not cpu_account))
