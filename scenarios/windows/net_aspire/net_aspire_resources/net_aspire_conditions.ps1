@@ -22,6 +22,9 @@ function Restore-AspirePaths {
         if ($entry -match '^([A-Za-z]:)\\hobl_workloads\\net_aspire\\') {
             $previous = Get-AspireLayout $Matches[1]
             $allowed += $previous.Source, $previous.Packages, $previous.Temp, (Join-Path $previous.Root 'ipc-dotnet-07751a59')
+            foreach ($overlay in $ipcOverlays.Keys) {
+                $allowed += Join-Path $previous.Root "ipc-dotnet-$overlay"
+            }
         }
     }
     if (!$added.Count -or ($added | Where-Object { $_ -notin $allowed })) {

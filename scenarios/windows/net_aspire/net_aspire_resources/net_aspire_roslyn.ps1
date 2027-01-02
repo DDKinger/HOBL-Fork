@@ -17,7 +17,9 @@ param(
     [switch]$IpcCounts,
     [switch]$DefenderExclusion,
     [switch]$MSBuildWindowsThreadPool,
-    [string]$WorkloadDrive = ""
+    [string]$WorkloadDrive = "",
+    [ValidateSet('off', 'roslyn_base', 'roslyn_opt', 'sdk_base', 'sdk_opt', 'all_base', 'all_opt')]
+    [string]$ProtoOverlay = 'off'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -141,11 +143,15 @@ $stock = Join-Path $bin 'VBCSCompiler.dll'
 $backup = "$stock.hobl-original"
 Write-Host "-- Roslyn variant $Variant, dotnet: $dotnet"
 . "$PSScriptRoot\net_aspire_workload.ps1"
+. "$PSScriptRoot\net_aspire_ipc.ps1"
 . "$PSScriptRoot\net_aspire_conditions.ps1"
 . "$PSScriptRoot\net_aspire_compiler.ps1"
 
 $factorialActive = $false
 $ipcActive = $MSBuildBatch -ne 'off'
+if ($ProtoOverlay -ne 'off' -and (!$ipcActive -or $Variant -ne 'A')) {
+    throw ' ERROR - Prototype overlays require variant A and a private IPC budget.'
+}
 $privateHost = ''
 $ipcReady = $false
 $lock = [Threading.Mutex]::new($false, 'Global\HOBL_net_aspire_roslyn')
@@ -154,10 +160,11 @@ try {
     catch [Threading.AbandonedMutexException] { $acquired = $true }
     if (!$acquired) { throw ' ERROR - Another Roslyn experiment is running.' }
     if ($ipcActive) {
-        if ($Variant -ne 'B' -or !$NewILLink -or $Binlog -or ($WprCpu -and !$CpuAccount) -or $Loops -lt 2 -or
+        if (($ProtoOverlay -eq 'off' -and $Variant -ne 'B') -or !$NewILLink -or $Binlog -or
+            ($WprCpu -and !$CpuAccount) -or $Loops -lt 2 -or
             $Factorial -notin 'profile','timing' -or ($IpcCounts -and $CpuAccount) -or
             (($IpcCounts -or $CpuAccount) -ne ($Factorial -eq 'profile'))) {
-            throw ' ERROR - IPC requires separate B/new packet, timing or CPU-only rows.'
+            throw ' ERROR - IPC requires B or A with a prototype overlay, pinned ILLink and separate packet, timing or CPU-only rows.'
         }
         foreach ($file in $pending, $pathsPending, $msbuildPending, $shardPending) {
             if (Test-Path -LiteralPath $file) { throw " ERROR - Pending recovery before IPC: $file" }
@@ -181,8 +188,7 @@ try {
     }
     $layout = Initialize-AspireWorkload $WorkloadDrive
     if ($ipcActive) {
-        . "$PSScriptRoot\net_aspire_ipc.ps1"
-        $privateHost = Use-AspireIpcSdk $layout $dotnet $MSBuildBatch -Create
+        $privateHost = Use-AspireIpcSdk $layout $dotnet $MSBuildBatch -Create -ProtoOverlay $ProtoOverlay
         $dotnet = $privateHost
         $sdkDir = Join-Path (Split-Path $dotnet) 'sdk\11.0.100'
         $config = "$sdkDir\MSBuild.runtimeconfig.json"
@@ -224,11 +230,14 @@ try {
         Stop-AspireMSBuild
     }
     if ($MSBuildWindowsThreadPool) { Enable-MSBuildWindowsPool }
-    if ($Variant -eq 'B') {
+    if ($ipcActive) {
+        $server = $stock
+        $expected = (Get-AspireIpcFiles $ProtoOverlay)[$ipcCompilerPath].hash
+        Stop-CompilerServer $server
+    } elseif ($Variant -eq 'B') {
         $server = $stock
         $expected = $patchHash
-        if ($ipcActive) { Stop-CompilerServer $stock }
-        else { Install-CompilerServer }
+        Install-CompilerServer
     } elseif ($Variant -eq 'C') {
         $server = Use-RoslynMain
         $expected = $mainHash
@@ -300,7 +309,7 @@ try {
             if ($factorialActive) {
                 # B shuts down the server in Restore-CompilerServer before restoring the SDK.
                 try { Stop-AspireMSBuild }
-                finally { if ($Variant -eq 'A') { Stop-CompilerServer $stock } }
+                finally { if ($Variant -eq 'A' -and !$ipcActive) { Stop-CompilerServer $stock } }
             }
             if ($acquired -and $RoslynLog -and $logDir -and $env:RoslynCommandLineLogFile -eq $logDir) {
                 Remove-Item Env:RoslynCommandLineLogFile

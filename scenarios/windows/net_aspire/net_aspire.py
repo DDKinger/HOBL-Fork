@@ -17,6 +17,7 @@ class NetAspire(core.app_scenario.Scenario):
     module = __module__.split('.')[-1]
     prep_version = "10"
     resources = module + "_resources"
+    proto_overlays = ['off', 'roslyn_base', 'roslyn_opt', 'sdk_base', 'sdk_opt', 'all_base', 'all_opt']
 
 
     # Set default parameters
@@ -42,6 +43,8 @@ class NetAspire(core.app_scenario.Scenario):
                       valOptions=['0', '1'])
     Params.setDefault(module, 'msbuild_batch', 'off', desc="Lab only: private MSBuild log packet budget in bytes.",
                       valOptions=['off', '0', '65536'])
+    Params.setDefault(module, 'proto_overlay', 'off', desc="Lab only: bundled DLLs for a private IPC SDK with variant A.",
+                      valOptions=proto_overlays)
     Params.setDefault(module, 'ipc_counts', '0', desc="Lab only: collect worker packet/write counts instead of timing.",
                       valOptions=['0', '1'])
     Params.setDefault(module, 'defender_exclusion', '0',
@@ -99,19 +102,29 @@ class NetAspire(core.app_scenario.Scenario):
             self.fail("Invalid net_aspire:factorial mode")
         cpu_account = Params.get(self.module, 'cpu_account') == '1'
         self.ipc_batch = Params.get(self.module, 'msbuild_batch')
+        overlay = Params.get(self.module, 'proto_overlay')
+        self.ipc_args = ""
         counts = Params.get(self.module, 'ipc_counts')
         if self.ipc_batch not in ('off', '0', '65536') or counts not in ('0', '1'):
             self.fail("Invalid MSBuild IPC settings")
+        if overlay not in self.proto_overlays:
+            self.fail("Invalid net_aspire:proto_overlay")
+        if overlay != 'off' and (self.ipc_batch == 'off' or self.roslyn != 'A'):
+            self.fail("proto_overlay requires roslyn_variant=A and a private msbuild_batch budget")
         if self.ipc_batch != 'off':
             tools = set((Params.get('global', 'tools') or '').replace(',', ' ').split())
-            if (self.roslyn != 'B' or analyzers not in ('new', 'control', 'valueset') or self.binlog or int(self.loops) < 2
+            if ((overlay == 'off' and self.roslyn != 'B') or analyzers not in ('new', 'control', 'valueset')
+                    or self.binlog or int(self.loops) < 2
                     or Params.get('global', 'trace') != '0' or Params.getCalculated('trace_providers').strip()
                     or not tools.issubset({'auto_recharge', 'display', 'audio_volume', 'run_report', 'power_mode'})
                     or (Params.get(self.module, 'wpr_cpu') == '1' and (self.factorial != 'profile' or not cpu_account))
                     or (self.factorial, counts, cpu_account) not in (
                         ('timing', '0', False), ('profile', '1', False), ('profile', '0', True))):
-                self.fail("IPC requires B/new and separate timing, packet-count or CPU-only rows, without tracing")
-            self.experiment_args += f" -MSBuildBatch {self.ipc_batch}"
+                self.fail("IPC requires B or A with proto_overlay, pinned ILLink and separate timing, packet-count or CPU-only rows, without tracing")
+            self.ipc_args = f" -MSBuildBatch {self.ipc_batch}"
+            if overlay != 'off':
+                self.ipc_args += f" -ProtoOverlay {overlay}"
+            self.experiment_args += self.ipc_args
             if counts == '1':
                 self.experiment_args += " -IpcCounts"
         elif counts == '1':
@@ -196,8 +209,7 @@ class NetAspire(core.app_scenario.Scenario):
         core.app_scenario.Scenario.tearDown(self)
 
         logging.info("Executing teardown script.")
-        ipc = f" -MSBuildBatch {self.ipc_batch}" if self.ipc_batch != 'off' else ""
-        self._call(["pwsh", f"{self.target}\\{self.module}_teardown.ps1{self.drive_arg}{ipc}"])
+        self._call(["pwsh", f"{self.target}\\{self.module}_teardown.ps1{self.drive_arg}{self.ipc_args}"])
 
 
     def kill(self):

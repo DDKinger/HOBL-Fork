@@ -165,6 +165,28 @@ shutdown frames. The counts exclude handshakes, the reverse direction, clean and
 Compare frames/write and bytes/write, not just writes. Changes in the emitted event mix
 or serialized sizes are not themselves savings. Do not time the counter or CPU runs.
 
+### Private prototype overlays (N1X only)
+
+`net_aspire:proto_overlay=off` (default) preserves the original behavior, including the
+external B payload for IPC. For the bundled prototypes, select `roslyn_variant=A` instead,
+keep `msbuild_batch=65536` fixed, and use the same prepared drive, pinned ILLink flavor
+and protection setting throughout each ABBA block. No file under `downloads\net_aspire`
+is needed. Only the private SDK is modified, never the installed SDK.
+
+| `proto_overlay` pair | Files replaced in addition to the private `Microsoft.Build.dll` |
+|---|---|
+| `roslyn_base`, `roslyn_opt` | `Roslyn\bincore\Microsoft.CodeAnalysis.dll` and `Roslyn\bincore\VBCSCompiler.dll` |
+| `sdk_base`, `sdk_opt` | `Microsoft.Build.Tasks.Core.dll` and `Microsoft.NET.HostModel.dll`; stock compiler |
+| `all_base`, `all_opt` | Both pairs, matched by suffix |
+
+Each arm uses its own `ipc-dotnet-<overlay>` directory for run and teardown. The directory
+isolates the Roslyn pipe; `hobl-aspire-<overlay>` isolates MSBuild nodes. Leave
+`SharedCompilationId` unset. SHA-256 checks cover the uploaded files, staged copy and
+cache. Check `protoOverlay`, `protoSha256` and `compilerSha256` in each factorial row.
+Keep `factorial=timing` separate from `factorial=profile cpu_account=1`. Use
+`defender_exclusion=0` or `1` consistently; the latter temporarily excludes the private
+SDK, not the installed SDK, along with the workload source, packages and TEMP.
+
 ### Power comparison
 
 For the AC-only power comparison, add the `ppm_core_parking_epp_sched` tool on top of Best

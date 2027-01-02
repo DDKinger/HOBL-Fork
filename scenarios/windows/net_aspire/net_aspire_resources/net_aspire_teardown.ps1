@@ -4,8 +4,14 @@
 param(
     [string]$logFile = "",
     [ValidateSet('off', '0', '65536')][string]$MSBuildBatch = 'off',
-    [string]$WorkloadDrive = ""
+    [string]$WorkloadDrive = "",
+    [ValidateSet('off', 'roslyn_base', 'roslyn_opt', 'sdk_base', 'sdk_opt', 'all_base', 'all_opt')]
+    [string]$ProtoOverlay = 'off'
 )
+
+if ($ProtoOverlay -ne 'off' -and (!$WorkloadDrive -or $MSBuildBatch -eq 'off')) {
+    throw ' ERROR - Prototype teardown requires a workload drive and a private IPC budget.'
+}
 
 $scriptDrive = Split-Path -Qualifier $PSScriptRoot
 if (-not $logFile) { $logFile = "$scriptDrive\hobl_data\net_aspire_teardown.log" }
@@ -59,7 +65,7 @@ if ($WorkloadDrive) {
         $layout = Initialize-AspireWorkload $WorkloadDrive -Teardown
         . "$PSScriptRoot\net_aspire_ipc.ps1"
         $systemHost = (Get-Command dotnet.exe -CommandType Application | Select-Object -First 1).Source
-        $privateHost = Use-AspireIpcSdk $layout $systemHost $MSBuildBatch
+        $privateHost = Use-AspireIpcSdk $layout $systemHost $MSBuildBatch -ProtoOverlay $ProtoOverlay
         if ((Get-Command dotnet.exe -CommandType Application | Select-Object -First 1).Source -ne $privateHost) {
             throw ' ERROR - Private IPC teardown host was not selected.'
         }

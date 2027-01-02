@@ -81,12 +81,20 @@ function Write-FactorialEvidence($Block, $Compiler, $Round) {
     $hash = Get-Hash $server
     $files = @(Get-FactorialAnalyzerFiles)
     $info = Get-FactorialDiagnostics "$scriptDrive\hobl_data\net_aspire_build.log"
-    [ordered]@{
+    $evidence = [ordered]@{
         mode = $Factorial; loop = $Round; roslyn = $Variant; newILLink = [bool]$NewILLink
         drive = $WorkloadDrive; blockStart = $Block.start; msbuild = $nodes
         compilerPid = $Compiler.Id; compilerStart = $start; compilerSha256 = $hash
         analyzerFiles = $files; analyzerReports = $info.reported; diagnostics = $info.diagnostics
-    } | ConvertTo-Json -Depth 5 -Compress | Add-Content -LiteralPath $factorialLog -Encoding utf8
+    }
+    if ($ProtoOverlay -ne 'off') {
+        $payloads = Get-AspireIpcFiles $ProtoOverlay
+        Assert-AspireIpcFiles $sdkDir $payloads
+        $evidence.protoOverlay = $ProtoOverlay
+        $evidence.protoSha256 = @{}
+        foreach ($part in $payloads.Keys) { $evidence.protoSha256[$part] = $payloads[$part].hash }
+    }
+    $evidence | ConvertTo-Json -Depth 5 -Compress | Add-Content -LiteralPath $factorialLog -Encoding utf8
     Write-Host "-- Factorial loop=$Round compiler=$($Compiler.Id) nodes=$($nodes.pid -join ',') reported ILLink=$($info.reported.Keys -join ',') diagnostics=$($info.diagnostics.Count)"
     if (!$nodes.Count -or $start -lt $Block.start -or ($nodes | Where-Object { $_.start -lt $Block.start }) -or
         ($Block.identity -and $identity -ne $Block.identity) -or $hash -ne $expected) {
